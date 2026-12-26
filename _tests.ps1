@@ -48,7 +48,10 @@
      16. Patch window         - the right servers are rebooted, in the
                                  operator's order, one at a time with a scan
                                  in between, at the chosen time; the plan
-                                 survives a restart and Stop disarms it.
+                                 survives a restart and Stop disarms it. A
+                                 time slept through is asked about.
+     17. Scan conclusions     - a scan must not hide a failed install, nor
+                                 take one that is still going for finished.
 
     Not covered: anything that talks to a live server, and the UI event
     handlers whose logic still sits inside the handler itself.
@@ -134,6 +137,7 @@ Invoke-Expression (Get-AssignmentText -VariablePath '$script:PendingRechecks')
 Invoke-Expression (Get-AssignmentText -VariablePath '$script:RecheckInterval')
 Invoke-Expression (Get-AssignmentText -VariablePath '$script:RecheckAttempts')
 function Add-PendingRecheck   { param([string]$ServerName) }
+function Remove-PendingRecheck { param([string]$ServerName) }
 function Step-PendingRechecks { }
 # The tick reports every job's outcome to the stale-password guard and gives it
 # a chance to tear the run down. The guard has a section of its own further
@@ -323,6 +327,20 @@ Check "the cause is kept"                      ($script:Props.Details -match 'Wi
 Check "no rescan after a failure"              ($script:Rescans.Count -eq 0)
 
 
+Case "what went wrong in an install is kept apart from the status"
+Invoke-Install -ServerName 'srv-i' -Result @{
+    Success = $true; InstalledCount = 0; FailedCount = 1; RebootRequired = $false
+    InstalledTitles = @(); FailedTitles = @('Update X (0x800F0922 - installer failed)'); Message = 'Installed 0 of 1 update(s), 1 failed'
+}
+Check "a failed update is recorded with its code" ($script:Props.InstallIssue -match '1 update\(s\) failed.*0x800F0922')
+Invoke-Install -ServerName 'srv-i' -Result @{ Success = $false; Error = 'The update agent refused' }
+Check "so is an install that failed outright"  ($script:Props.InstallIssue -match 'The update agent refused')
+Invoke-Install -ServerName 'srv-i' -Result @{
+    Success = $true; InstalledCount = 1; FailedCount = 0; RebootRequired = $false
+    InstalledTitles = @('KB1'); FailedTitles = @(); Message = 'Installed 1 update(s)'
+}
+Check "a clean install records nothing"        ($script:Props.InstallIssue -eq '')
+
 Case "starting an install clears the count from last time"
 # The count is only written back on success, so a run that fails outright would
 # otherwise leave the previous number on screen as if it had just been achieved.
@@ -347,6 +365,7 @@ $script:Props = @{}
 Invoke-InstallServer -ServerName 'srv-again'
 Check "the previous count is cleared"          ($script:Props.Installed -eq '-')
 Check "the row says it is being checked"       ($script:Props.Status -eq 'Checking...')
+Check "the last install's failure is cleared"  ($script:Props.InstallIssue -eq '')
 
 $script:Props = @{}
 Invoke-InstallServerSequential -ServerName 'srv-again'
@@ -1047,7 +1066,11 @@ Invoke-Expression (Get-FunctionText -Name 'ConvertTo-KBNumbers')
 Invoke-Expression (Get-FunctionText -Name 'Save-ExcludedKB')
 Invoke-Expression (Get-FunctionText -Name 'Load-ExcludedKB')
 Invoke-Expression (Get-FunctionText -Name 'Set-ExcludedKB')
+Invoke-Expression (Get-FunctionText -Name 'Update-ExcludedKB')
 Invoke-Expression (Get-FunctionText -Name 'Get-InstallPayload')
+# Stands in for the message box.
+$script:ClearAsked = 0; $script:ClearAnswer = $false
+function Confirm-ClearExcludedKB { $script:ClearAsked++; $script:ClearAnswer }
 
 $script:CredDir        = Join-Path $env:TEMP "spt-kb-$PID"
 $script:ExcludedKBFile = Join-Path $script:CredDir 'excluded-kb.json'
@@ -1087,6 +1110,26 @@ $script:ExcludedKB = @()
 $back = Load-ExcludedKB
 Check "exactly one entry came back"            ($back.Count -eq 1)
 Check "and it is the whole number"             ($back[0] -eq '5120238')
+
+Case "Cancel in the dialog does not clear the list"
+# InputBox returns the same empty string for Cancel and for an emptied box.
+Set-ExcludedKB -Text 'KB5120238, 5034441' | Out-Null
+$script:ClearAsked = 0; $script:ClearAnswer = $false
+Check "an empty answer changes nothing by itself" (-not (Update-ExcludedKB -Text ''))
+Check "the operator was asked"                 ($script:ClearAsked -eq 1)
+Check "both are still held back"               ($script:ExcludedKB.Count -eq 2)
+Check "on disk too"                            ((Load-ExcludedKB).Count -eq 2)
+Check "text with no KB number is asked about too" ((-not (Update-ExcludedKB -Text 'latest rollup')) -and $script:ClearAsked -eq 2)
+Check "and does not clear the list either"     ($script:ExcludedKB.Count -eq 2)
+$script:ClearAnswer = $true
+Check "a confirmed clearing goes through"      ((Update-ExcludedKB -Text '') -and $script:ExcludedKB.Count -eq 0)
+
+Case "an ordinary change is not asked about"
+$script:ClearAsked = 0
+Check "a new list is applied"                  ((Update-ExcludedKB -Text 'KB5000802') -and $script:ExcludedKB[0] -eq '5000802')
+Set-ExcludedKB -Text '' | Out-Null
+Check "Cancel with nothing held back is quiet" (-not (Update-ExcludedKB -Text ''))
+Check "no question in either case"             ($script:ClearAsked -eq 0)
 
 Case "clearing the list removes the file"
 Set-ExcludedKB -Text '' | Out-Null
@@ -1228,10 +1271,15 @@ Section "Patch window"
 # says in the morning what happened.
 # =============================================================================
 Invoke-Expression (Get-AssignmentText -VariablePath '$script:PatchWindowBusy')
+Invoke-Expression (Get-AssignmentText -VariablePath '$script:PatchWindowGrace')
+Invoke-Expression (Get-AssignmentText -VariablePath '$script:KeepAwake')
+Invoke-Expression (Get-AssignmentText -VariablePath '$script:AttentionStatuses')
 foreach ($fn in 'New-PatchWindowPlan', 'Get-PatchWindowRebootList', 'Test-PatchWindowBusy',
                 'Format-PatchWindowCountdown', 'Get-PatchWindowBannerText', 'Get-PatchWindowSummary',
                 'Save-PatchWindow', 'Read-PatchWindow', 'Clear-PatchWindow', 'Start-PatchWindowInstall',
-                'Start-PatchWindowReboot', 'Complete-PatchWindow', 'Step-PatchWindow') {
+                'Start-PatchWindowReboot', 'Complete-PatchWindow', 'Step-PatchWindow',
+                'Start-PatchWindow', 'Suspend-PatchWindow', 'Complete-LatePatchWindow', 'Sync-KeepAwake',
+                'Get-AttentionText', 'Split-RebootCandidates') {
     Invoke-Expression (Get-FunctionText -Name $fn)
 }
 
@@ -1242,6 +1290,11 @@ $script:PatchWindowFile = Join-Path $pwDir 'patch-window.json'
 
 $script:Installed     = @()
 $script:RebootStarted = @()
+# The question about a missed window, and the call that holds off sleep.
+$script:LatePrompts = 0
+$script:AwakeCalls  = @()
+function Show-LatePatchWindowPrompt { $script:LatePrompts++ }
+function Set-KeepAwake { param([bool]$On) $script:AwakeCalls += $On }
 function Update-PatchWindowBanner { param([datetime]$Now) }
 function Save-ServerList { }
 function Sync-RunspacePool { }
@@ -1249,7 +1302,7 @@ function Start-ProgressBatch { param([int]$Total) }
 function Invoke-InstallServer { param([string]$ServerName) $script:Installed += $ServerName }
 function Invoke-RebootServerSequential { param([string]$ServerName) $script:RebootStarted += $ServerName }
 
-# Rows are name, status, reboot flag[, details].
+# Rows are name, status, reboot flag[, details[, what failed in the install]].
 function Set-PwGrid {
     param([object[]]$Rows)
     $script:ServerData = [System.Collections.ObjectModel.ObservableCollection[PSObject]]::new()
@@ -1257,6 +1310,7 @@ function Set-PwGrid {
         $script:ServerData.Add([PSCustomObject]@{
             ServerName = $r[0]; Status = $r[1]; RebootRequired = $r[2]
             Details    = if ($r.Count -gt 3) { $r[3] } else { "" }
+            InstallIssue = if ($r.Count -gt 4) { $r[4] } else { "" }
         })
     }
 }
@@ -1273,6 +1327,7 @@ function Reset-Pw {
     $script:SequentialRunning  = $false
     $script:RebootVerifyScan   = $false
     $script:PatchWindow        = $null
+    $script:LatePrompts = 0; $script:Sent = @()
     Remove-Item -LiteralPath $script:PatchWindowFile -Force -ErrorAction SilentlyContinue
 }
 
@@ -1383,6 +1438,98 @@ $script:RebootQueueRunning = $false
 Step-PatchWindow -Now $pwAt.AddMinutes(5)
 Check "once it is over, the window goes ahead" ($script:RebootStarted -contains 'SRV-A')
 
+Case "a reboot time slept through is asked about, not acted on"
+# The computer sleeps at 01:00 and is opened at 08:30: nobody wants the
+# servers to start going down at that moment.
+Reset-Pw
+Set-PwGrid @(,@('SRV-A', 'Reboot Required', 'Yes'))
+$script:PatchWindow = New-TestPlan -Servers @('SRV-A')
+Step-PatchWindow -Now $pwAt.AddHours(-1)
+$morning = $pwAt.AddHours(6.5)
+Step-PatchWindow -Now $morning
+Check "nothing was rebooted"                   ($script:RebootStarted.Count -eq 0)
+Check "the operator is asked"                  ($script:LatePrompts -eq 1)
+Check "the log says it was missed"             ((Get-LoggedLike 'WARN|Patch window held*').Count -eq 1)
+Check "and so does a mail"                     (@($script:Sent | Where-Object { $_.Event -eq 'PatchWindow' }).Count -eq 1)
+Check "the banner says it is waiting"          ((Get-PatchWindowBannerText -Window $script:PatchWindow -Now $morning) -match 'missed the reboot time.*waiting for your answer')
+Step-PatchWindow -Now $morning.AddSeconds(1)
+Step-PatchWindow -Now $morning.AddHours(2)
+Check "it is asked once"                       ($script:LatePrompts -eq 1)
+Check "and still nothing is rebooted"          ($script:RebootStarted.Count -eq 0)
+
+Case "Yes to a missed window starts it, however long the answer took"
+Complete-LatePatchWindow -Plan $script:PatchWindow -StartNow $true -Now $morning.AddHours(3)
+Step-PatchWindow -Now $morning.AddHours(3).AddSeconds(1)
+Check "the reboot starts"                      ($script:RebootStarted -contains 'SRV-A')
+Check "without a second question"              ($script:LatePrompts -eq 1)
+
+Case "No to a missed window drops it"
+Reset-Pw
+Set-PwGrid @(,@('SRV-A', 'Reboot Required', 'Yes'))
+$script:PatchWindow = New-TestPlan -Servers @('SRV-A')
+Step-PatchWindow -Now $morning
+Complete-LatePatchWindow -Plan $script:PatchWindow -StartNow $false -Now $morning
+Step-PatchWindow -Now $morning.AddSeconds(1)
+Check "the plan is gone"                       ($null -eq $script:PatchWindow)
+Check "and nothing was rebooted"               ($script:RebootStarted.Count -eq 0)
+
+Case "an answer does not carry over to another plan"
+Reset-Pw
+Set-PwGrid @(,@('SRV-A', 'Reboot Required', 'Yes'))
+$old = New-TestPlan -Servers @('SRV-A'); $old.Phase = 'Overdue'
+$script:PatchWindow = New-TestPlan -Servers @('SRV-A')
+Complete-LatePatchWindow -Plan $old -StartNow $false -Now $morning
+Check "the plan armed since is untouched"      ($null -ne $script:PatchWindow)
+
+Case "a long wait for a run started by hand is not a missed window"
+Reset-Pw
+Set-PwGrid @(,@('SRV-A', 'Reboot Required', 'Yes'))
+$script:PatchWindow = New-TestPlan -Servers @('SRV-A')
+$script:RebootQueueRunning = $true
+foreach ($m in 0..90) { Step-PatchWindow -Now $pwAt.AddMinutes($m) }
+$script:RebootQueueRunning = $false
+Step-PatchWindow -Now $pwAt.AddMinutes(91)
+Check "the window goes ahead afterwards"       ($script:RebootStarted -contains 'SRV-A')
+Check "with no question"                       ($script:LatePrompts -eq 0)
+
+Case "sleeping through the end of that wait is"
+Reset-Pw
+$script:PatchWindow = New-TestPlan -Servers @('SRV-A')
+$script:RebootQueueRunning = $true
+Step-PatchWindow -Now $pwAt
+$script:RebootQueueRunning = $false
+Step-PatchWindow -Now $morning
+Check "nothing was rebooted"                   ($script:RebootStarted.Count -eq 0)
+Check "the operator is asked"                  ($script:LatePrompts -eq 1)
+
+Case "the computer is kept awake exactly as long as a plan is armed"
+Reset-Pw
+$script:KeepAwake = $false; $script:AwakeCalls = @()
+Start-PatchWindow -Plan (New-TestPlan -Servers @('SRV-A'))
+Check "arming a plan holds off sleep"          (($script:AwakeCalls -join ',') -eq 'True')
+Clear-PatchWindow
+Check "cancelling lets it sleep again"         (($script:AwakeCalls -join ',') -eq 'True,False')
+Start-PatchWindow -Plan (New-TestPlan -Servers @('SRV-A'))
+Complete-PatchWindow
+Check "so does finishing"                      (($script:AwakeCalls -join ',') -eq 'True,False,True,False')
+
+Case "Reboot Selected and Reboot All leave busy servers alone"
+Set-PwGrid @(
+    @('SRV-A', 'Reboot Required',  'Yes'),
+    @('SRV-B', 'Installing...',    'Yes'),
+    @('SRV-C', 'Still installing', 'Yes'),
+    @('SRV-D', 'Checking...',      'Yes'),
+    @('SRV-E', 'Completed with errors', 'Yes'))
+$split = Split-RebootCandidates -Servers @($script:ServerData)
+Check "only the idle ones are taken"           (($split.Ready.ServerName -join ',') -eq 'SRV-A,SRV-E')
+Check "the others are named with the reason"   ($split.BusyNote -match 'SRV-B \(Installing\.\.\.\), SRV-C \(Still installing\), SRV-D')
+$split = Split-RebootCandidates -Servers @($script:ServerData[1])
+Check "all of them busy leaves nothing"        ($split.Ready.Count -eq 0)
+$split = Split-RebootCandidates -Servers @($script:ServerData[0])
+Check "nobody busy leaves nothing to say"      ($split.Ready.Count -eq 1 -and $split.BusyNote -eq '')
+$split = Split-RebootCandidates -Servers @()
+Check "an empty list stays empty"              ($split.Ready.Count -eq 0 -and $split.BusyNote -eq '')
+
 Case "the install starts once every scan is back"
 Reset-Pw
 Set-PwGrid @(
@@ -1471,6 +1618,19 @@ Check "the clean one is not"                   ((Get-LoggedLike '*needs attentio
 Check "the skipped one is listed"              ((Get-LoggedLike '*skipped - SRV-D : no reboot needed*').Count -eq 1)
 Check "the window is closed"                   ($null -eq $script:PatchWindow)
 Check "and forgotten on disk"                  (-not (Test-Path -LiteralPath $script:PatchWindowFile))
+
+Case "a failed install that needed no reboot is not hidden among the skipped"
+Reset-Pw
+Set-PwGrid @(
+    @('SRV-A', 'Available (1)', 'No', 'x', '1 update(s) failed in the last install: Update X (0x800F0922)'),
+    @('SRV-B', 'Error',         '-',  'Install error: refused'),
+    @('SRV-C', 'Up to date',    'No'))
+$script:PatchWindow = New-TestPlan -Servers @('SRV-A','SRV-B','SRV-C')
+Step-PatchWindow -Now $pwAt
+Check "both failures need attention"           ((Get-LoggedLike 'WARN|Patch window finished: 0 rebooted, 0 clean, 2 need attention, 3 skipped').Count -eq 1)
+Check "the failure code is in the report"      ((Get-LoggedLike 'WARN|*needs attention - SRV-A : Available (1)*0x800F0922*').Count -eq 1)
+Check "and in the mail"                        (($script:Sent[0].Lines -join "`n") -match 'needs attention - SRV-A.*0x800F0922')
+Check "a clean skipped server is not"          ((Get-LoggedLike '*needs attention - SRV-C*').Count -eq 0)
 
 Case "a clean night is reported as such"
 Reset-Pw
@@ -1675,6 +1835,8 @@ Check "the scan was not asked to hand on"      ($script:ScanHandsOn -eq $false)
 Check "it reports that it did not hand on"     ($out[0] -eq $false)
 
 Invoke-Expression (Get-FunctionText -Name 'Invoke-ScanServer')
+Invoke-Expression (Get-FunctionText -Name 'Complete-ScanResult')
+Invoke-Expression (Get-FunctionText -Name 'Test-InstallUnconfirmed')
 $script:CredOk = $true
 function Ensure-Credential { $script:CredOk }
 function Invoke-ScanWith {
@@ -1705,6 +1867,103 @@ $script:CredOk = $true
 Case "an ordinary scan leaves the queue alone"
 Invoke-ScanWith ([PSCustomObject]@{ Success = $true; Count = 0; RebootRequired = $false; Updates = @() })
 Check "the queue was not touched"              ($script:Advanced -eq 0)
+
+# -- What a scan may and may not conclude --------------------------------------
+# These run against a real grid row, because the point is what the row says
+# after one operation has written over another.
+$rowUpdateStub = ${function:Update-ServerEntry}
+function Update-ServerEntry {
+    param([string]$ServerName, [hashtable]$Properties)
+    $row = $script:ServerData | Where-Object { $_.ServerName -eq $ServerName }
+    foreach ($k in $Properties.Keys) { $row | Add-Member -NotePropertyName $k -NotePropertyValue $Properties[$k] -Force }
+}
+function Get-ScanRow { $script:ServerData[0] }
+function Reset-ScanRow {
+    param([string]$Status, [string]$Reboot = 'No', [string]$Issue = '')
+    Set-PwGrid @(,@('srv-s', $Status, $Reboot, '', $Issue))
+    $script:PendingRechecks.Clear(); $script:Logged = @()
+}
+$found = [PSCustomObject]@{ Success = $true; Count = 1; RebootRequired = $false; Updates = @([PSCustomObject]@{ KB = '5000001'; Title = 'Update X' }) }
+$none  = [PSCustomObject]@{ Success = $true; Count = 0; RebootRequired = $false; Updates = @() }
+$dead  = [PSCustomObject]@{ Success = $false; Error = 'WinRM cannot complete the operation' }
+$going = [PSCustomObject]@{ Success = $false; InstallRunning = $true; TaskName = 'SPT_Install_1'; Error = "An install is still running on the server (task 'SPT_Install_1')" }
+
+Case "the scan after a failed install does not hide the failure"
+Reset-ScanRow 'Installing...'
+Complete-InstallResult -ServerName 'srv-s' -Result ([PSCustomObject]@{
+    Success = $true; InstalledCount = 0; FailedCount = 1; RebootRequired = $false
+    FailedTitles = @('Update X (0x800F0922 - installer failed)'); Message = 'Installed 0 of 1 update(s), 1 failed'
+})
+& $script:Launched.OnComplete $found
+Check "the server can be installed to again"   ((Get-ScanRow).Status -eq 'Available (1)')
+Check "the failure code is still in the row"   ((Get-ScanRow).Details -match '0x800F0922')
+Check "next to what the scan found"            ((Get-ScanRow).Details -match 'KB5000001: Update X')
+Invoke-ScanWith $found
+Check "a second scan keeps it, once"           (([regex]::Matches((Get-ScanRow).Details, '0x800F0922')).Count -eq 1)
+Invoke-ScanWith ([PSCustomObject]@{ Success = $true; Count = 0; RebootRequired = $true; Updates = @() })
+Check "so does one with a reboot still pending" ((Get-ScanRow).InstallIssue -match '0x800F0922')
+Invoke-ScanWith $none
+Check "nothing outstanding drops it"           ((Get-ScanRow).InstallIssue -eq '' -and (Get-ScanRow).Details -eq 'No pending updates')
+
+Case "a failed check does not end an unfinished install"
+Reset-ScanRow 'Still installing' 'Yes'
+Invoke-ScanWith $dead
+Check "the row still says so"                  ((Get-ScanRow).Status -eq 'Still installing')
+Check "and why it is not known"                ((Get-ScanRow).Details -match 'WinRM connection failed')
+Check "so the window does not reboot it"       (@((Get-PatchWindowRebootList -Servers @('srv-s')).Reboot).Count -eq 0)
+Reset-ScanRow 'Scanning...' 'Yes'
+Add-PendingRecheck -ServerName 'srv-s'
+Invoke-ScanWith $dead
+Check "nor with another scan already running"  ((Get-ScanRow).Status -eq 'Still installing')
+Reset-ScanRow 'Up to date'
+Invoke-ScanWith $dead
+Check "an ordinary failed scan is an error"    ((Get-ScanRow).Status -eq 'Error')
+
+Case "a server that says it is still installing is believed"
+Reset-ScanRow 'Cancelled' 'Yes'
+Invoke-ScanWith $going
+Check "the row says so"                        ((Get-ScanRow).Status -eq 'Still installing')
+Check "with the task to look for"              ((Get-ScanRow).Details -match 'SPT_Install_1')
+Check "and a re-check is queued"               ($script:PendingRechecks.Count -eq 1)
+$script:PendingRechecks[0].Remaining = 1
+Invoke-ScanWith $going
+Check "an answer does not use up the attempts" ($script:PendingRechecks.Count -eq 1 -and $script:PendingRechecks[0].Remaining -eq $script:RecheckAttempts)
+Invoke-ScanWith $none
+Check "a real result ends it"                  ((Get-ScanRow).Status -eq 'Up to date' -and $script:PendingRechecks.Count -eq 0)
+Check "and says so in the log"                 ((Get-LoggedLike '*install confirmed as finished*').Count -eq 1)
+
+Case "a reboot settles an unfinished install"
+Reset-ScanRow 'Rebooting...'
+Add-PendingRecheck -ServerName 'srv-s'
+Complete-RebootMonitor -ServerName 'srv-s' -Monitor ([PSCustomObject]@{ Phase = 'Online' }) | Out-Null
+& $script:Launched.OnComplete $dead
+Check "no re-check is left"                    ($script:PendingRechecks.Count -eq 0)
+Check "a failed scan afterwards is an error"   ((Get-ScanRow).Status -eq 'Error')
+Set-Item function:Update-ServerEntry $rowUpdateStub
+$script:PendingRechecks.Clear()
+
+# The part that runs on the server. The session is faked and the remote block is
+# run here, up to the first thing it would do after the question.
+Case "a scan asks the server about a running install first"
+$remote = & ([ScriptBlock]::Create((Get-AssignmentText -VariablePath '$script:RunAsSystemScript') + "`n`$script:RunAsSystemScript"))
+function Invoke-Remote {
+    param([string]$Operation, [object[]]$Tasks)
+    $script:FakeTasks = $Tasks
+    function New-PSSession { 'session' }
+    function Remove-PSSession { }
+    function Invoke-Command { param($Session, $ArgumentList, $ScriptBlock, $ErrorAction) & $ScriptBlock @ArgumentList }
+    function Get-ScheduledTask { param($TaskName, $ErrorAction) $script:FakeTasks | Where-Object { $_.TaskName -like $TaskName } }
+    function Join-Path { throw 'went on to do the work' }
+    & $remote 'srv-s' $null 'payload' 60 $Operation
+}
+$busyTask  = [PSCustomObject]@{ TaskName = 'SPT_Install_1'; State = 'Running' }
+$endedTask = [PSCustomObject]@{ TaskName = 'SPT_Install_0'; State = 'Ready' }
+$out = Invoke-Remote -Operation 'Scan' -Tasks @($endedTask, $busyTask)
+Check "a running install stops the scan"       ($out.InstallRunning -and $out.TaskName -eq 'SPT_Install_1' -and -not $out.Success)
+$out = Invoke-Remote -Operation 'Scan' -Tasks @($endedTask, [PSCustomObject]@{ TaskName = 'SPT_Scan_2'; State = 'Running' })
+Check "one that has ended does not, nor another scan" ($out.Error -match 'went on to do the work')
+$out = Invoke-Remote -Operation 'Install' -Tasks @($busyTask)
+Check "an install does not ask"                ($out.Error -match 'went on to do the work')
 
 # -- The queue draining is what ends the window -------------------------------
 Invoke-Expression (Get-FunctionText -Name 'Step-RebootQueue')
@@ -1910,6 +2169,12 @@ Check "a blocked server is listed with why"    (($rep.Lines -join "`n") -match '
 Check "a partly failed install too"            (($rep.Lines -join "`n") -match 'SRV-C : Completed with errors')
 Check "the one awaiting a reboot is named"     (($rep.Lines -join "`n") -match 'awaiting a reboot: SRV-A')
 Check "a clean server is not in the mail"      (-not (($rep.Lines -join "`n") -match 'SRV-B'))
+
+Case "a failed install is still reported after the scan has renamed it"
+Set-PwGrid @(,@('SRV-A', 'Available (1)', 'No', 'x', '1 update(s) failed in the last install: Update X (0x800F0922)'))
+$rep = Get-BatchReport -Kind 'Install' -Label 'Install selected' -Servers @('SRV-A')
+Check "it needs attention"                     ($rep.Summary -match '1 need attention')
+Check "with the failure code"                  (($rep.Lines -join "`n") -match 'SRV-A : Available \(1\) - .*0x800F0922')
 
 Case "a reboot report does not talk about pending reboots"
 Set-PwGrid @(

@@ -47,7 +47,7 @@ Every run gets its own GUID in the task and file names, so two operations agains
 
 The install time limit is set in the toolbar ("Limit", 30–240 minutes, default 90): cumulative updates routinely run for more than an hour. Running out of time cancels nothing — the install continues on the server, and the tool merely stops waiting and marks the row `Still installing`. In that case the task and its log are **deliberately left behind** in `%ProgramData%\ServerPatchTool`: deleting the task would not stop a running install, only destroy the one record of what happened. Leftovers older than a week are cleaned up during the next operation against that server.
 
-`Still installing` no longer sits there until somebody scans by hand. The tool comes back to such a server every 10 minutes, up to six times, and scans as soon as the server is free to answer. The first successful scan replaces the status with a real one. If the server has still not answered after an hour, the tool stops trying and says plainly in the log that a manual scan is needed. Re-checks do not survive closing the window.
+`Still installing` no longer sits there until somebody scans by hand. The tool comes back to such a server every 10 minutes, up to six times, and scans as soon as the server is free to answer. Every scan first asks the server whether an install started by this tool is still running there. If it is, nothing is scanned: the row stays `Still installing` and the re-checks carry on. A check that fails to connect leaves the status alone too, because it says nothing about the install. The first successful scan replaces the status with a real one. If the server has still not answered after an hour, the tool stops trying and says plainly in the log that a manual scan is needed. Re-checks do not survive closing the window.
 
 ### Watching the reboot
 
@@ -60,6 +60,8 @@ In sequential mode the queue waits on this: the next server is not rebooted unti
 ### Reading the status after an install
 
 Results are reported per KB. If some updates did not install, the server gets the status `Completed with errors`, and the updates that failed stay in the `Available` count and are listed in `Details` and in the log. After an install the tool runs a confirming scan and replaces the installer's own account of events with the server's verified state; when a reboot is required, that scan happens after it.
+
+That scan only knows which updates are missing, so a failed install becomes `Available (N)` again, ready for another try. The failure is not lost: `Details` keeps the failed updates and their codes in front of the scan result, and the run report and the patch window report list the server as needing attention. The note goes away when the next install starts, or when a scan finds nothing outstanding and no reboot pending.
 
 Updates that failed carry the update agent's failure code:
 
@@ -90,7 +92,7 @@ Updates put on by hand still leave Windows waiting for a restart, and that resta
 
 The scan finds such a reboot because it does not go by what this tool installed. It reports one when the update agent's own flag is set **or** when either servicing-stack key is — `Component Based Servicing\RebootPending` or `WindowsUpdate\Auto Update\RebootRequired` — which is what `wusa`, DISM and vendor installers leave behind. The install pre-flight reads the same two keys.
 
-At the end the log has a report: how many were rebooted, which ones are clean (post-reboot scan `Up to date`, no reboot pending), which need attention (updates still pending, offline, scan failed) and which were skipped, and why.
+At the end the log has a report: how many were rebooted, which ones are clean (post-reboot scan `Up to date`, no reboot pending), which need attention (updates still pending, offline, scan failed) and which were skipped, and why. A skipped server whose install failed is listed under both: it needed no reboot, but it does need a look.
 
 While a plan is armed, the status bar shows a countdown next to a **Cancel** button: `Patch window: waiting - reboot Wed 23.09 02:00 (in 7 h 13 min), 4 of 5 need a reboot`. While the scan or install runs it counts the servers in the plan; once they are done it counts the ones that will actually go down, by the same rule the reboot itself applies. During the reboots it reads `sequential reboot in progress`, and Cancel is disabled — **Stop** is what ends a run that has begun.
 
@@ -107,10 +109,14 @@ Four prompts belong to a patch window. In all but the first, **No is the default
 
 At start-up, a saved plan gets a fifth prompt. If its time is still ahead, it offers to restore the countdown and Enter accepts. If the time has already passed — the workstation restarted overnight, say — the prompt says plainly that **Yes** starts rebooting immediately, one by one, and the default is No.
 
+The same question comes up without a restart if the computer slept through the reboot time, or the tool was unresponsive for more than 10 minutes when it was due. Nothing is rebooted until it is answered, and the default is No. The log says the window was held, and a mail goes out if patch window mails are on.
+
 Other things to know:
 
 - **The tool has to stay open.** A locked screen is fine. Logging off, closing the window, or the workstation restarting (watch for its own Windows Update) means nothing happens at the reboot time.
+- **The computer is kept from falling asleep** on its own while a plan is armed. Closing the lid or choosing Sleep still works, and so may a power policy. That is what the question about a missed reboot time is for.
 - **The plan is saved** to `%LOCALAPPDATA%\ServerPatchTool\patch-window.json`, mode included. If the tool was closed, the next start offers to restore it; if the time has already passed, it asks whether to start the reboots now. A restored plan never installs — that decision belonged to the session that is gone — but one whose mode included a scan is **scanned again on restore**, because the grid it would otherwise trust is as old as the closed session, and a server patched by hand in between would read `Reboot? = No` and be skipped. An overdue plan is not scanned first: **Yes** there means reboot now. Scans or installs that were in progress when the tool closed are not resumed.
+- **Reboot Selected** and **Reboot All** follow the same rule about busy servers: one that is scanning, installing or `Still installing` is left out, and the confirmation names it. Rebooting a single server from the context menu does not check.
 - **Stop** also cancels the plan, and so does the password guard halting a run.
 - A reboot run started by hand when the time comes is not interrupted. The window waits for it to finish.
 
@@ -120,7 +126,7 @@ A night window is only useful if its result reaches someone, and the report othe
 
 | Event | Sent when | Subject looks like |
 |---|---|---|
-| A patch window finishes | The morning report, after the last reboot and its scan | `[SPT] Patch window finished: 4 rebooted, 2 clean, 2 need attention, 1 skipped` |
+| A patch window finishes | The morning report, after the last reboot and its scan; also when a missed reboot time is waiting for an answer | `[SPT] Patch window finished: 4 rebooted, 2 clean, 2 need attention, 1 skipped` |
 | A run is halted | The stale-password guard stopped a run before the domain lockout policy did | `[SPT] Run halted: 2 logons in a row were rejected` |
 | An install started by hand finishes | Install Selected/All, parallel or sequential | `[SPT] Install all (parallel) finished: 5 server(s), 1 need attention, 3 awaiting a reboot` |
 | A reboot started by hand finishes | Reboot Selected/All, parallel or sequential | `[SPT] Reboot all (sequential) finished: 4 server(s), 1 need attention` |
@@ -182,7 +188,7 @@ A rotated domain password is changed in place with "Credentials ▾ → Change P
 
 Two things happen before any update is downloaded.
 
-**Held-back KBs.** One bad cumulative fails on every server in the estate, and until the vendor fixes it the only way through a window was to let it fail again each time. The "Held-back KBs" button takes a list of KB numbers - typed however you like, KB5120238 or 5120238 - and every install skips them until the list is cleared. The list travels to each server as a prelude line prepended to the install payload, so the update agent never selects those updates at all, rather than being told to undo them afterwards. Anything typed that is not a KB number is dropped rather than sent: a stray word would match nothing on the server and look exactly like a working exclusion, right up to the moment the update installs anyway.
+**Held-back KBs.** One bad cumulative fails on every server in the estate, and until the vendor fixes it the only way through a window was to let it fail again each time. The "Held-back KBs" button takes a list of KB numbers - typed however you like, KB5120238 or 5120238 - and every install skips them until the list is cleared. Clearing it takes a confirmation, because the dialog returns the same empty answer for Cancel as for an emptied box. The list travels to each server as a prelude line prepended to the install payload, so the update agent never selects those updates at all, rather than being told to undo them afterwards. Anything typed that is not a KB number is dropped rather than sent: a stray word would match nothing on the server and look exactly like a working exclusion, right up to the moment the update installs anyway.
 
 **Pre-flight.** An install that runs the system drive dry fails with 0x80070070 about an hour in, having spent the window and changed nothing, and a disabled update agent fails on the first call into it. Both facts cost one WinRM round trip to learn beforehand, so they are learned beforehand. A server with less than 8 GB free on its system drive, or with the Windows Update service disabled or missing, is marked "Blocked" with the reason and no install is started - and in a sequential run the queue moves straight on to the next server rather than stopping. A reboot that is already pending is reported as a warning instead: plenty of estates patch on top of one, and it is worth having in the log when a failure follows.
 
@@ -199,9 +205,9 @@ Parses the main file, loads the XAML markup (the main window, and the patch-wind
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File _tests.ps1
 ```
 
-Behavioural tests — 460 checks, no live server and no window required. The tool is a single file that builds a window as it loads, so it cannot simply be dot-sourced; instead each unit under test is located in the real file with the PowerShell parser and evaluated on its own against stubs. That way the shipped code is exercised rather than a copy of it, and a test fails loudly if the code it targets is renamed or moved.
+Behavioural tests — 526 checks, no live server and no window required. The tool is a single file that builds a window as it loads, so it cannot simply be dot-sourced; instead each unit under test is located in the real file with the PowerShell parser and evaluated on its own against stubs. That way the shipped code is exercised rather than a copy of it, and a test fails loudly if the code it targets is renamed or moved.
 
-Covered: the job completion timer, install reporting, credential selection, removal and password changes, the stale-password guard and the credential test, held-back updates and the install pre-flight, the post-reboot monitor and how it is launched, the sequential queues, deferred re-checks, both time limits, and the patch window (plan validation and its three modes, who is rebooted and in what order, the phases and the reboot time, the scan-before-next hand-over, the morning report, saving and restoring the plan — mode included, and older files without one — and Stop disarming it), and the email notifications (settings validation and storage, which events are sent, the message an operator gets, when a run counts as finished, and a refused send staying a warning).
+Covered: the job completion timer, install reporting, credential selection, removal and password changes, the stale-password guard and the credential test, held-back updates and the install pre-flight, the post-reboot monitor and how it is launched, the sequential queues, deferred re-checks, both time limits, and the patch window (plan validation and its three modes, who is rebooted and in what order, the phases and the reboot time, the scan-before-next hand-over, the morning report, saving and restoring the plan — mode included, and older files without one — Stop disarming it, and a reboot time that was slept through), what a scan may conclude after a failed or unfinished install, and the email notifications (settings validation and storage, which events are sent, the message an operator gets, when a run counts as finished, and a refused send staying a warning).
 
 > [!IMPORTANT]
 > `.ps1` files are stored **without a BOM**, so PowerShell 5.1 reads them in the system's single-byte code page. Code and strings must stay ASCII. The validator checks this.
@@ -222,7 +228,8 @@ Anything a callback needs to do therefore belongs in a named function. Function 
 
 ## Known limitations
 
-- **No per-server locking.** Nothing stops a scan from being started against a server that is currently installing. Task and file names are unique per run, so nothing is corrupted; the update agent serialises the work and the second operation fails with a confusing error.
+- **No per-server locking.** A scan notices an install that is still running, but nothing stops a second install from being started on the same server. Task and file names are unique per run, so nothing is corrupted; the update agent serialises the work and the second operation fails with a confusing error.
+- **Sleep in the middle of the reboots is not caught.** The missed-time question covers the start of a patch window. If the computer is put to sleep once the reboots have begun, the queue carries on when it wakes.
 - **Nothing survives closing the window** except a scheduled patch window, which is offered again at the next start. In-flight monitoring, sequential queues and deferred re-checks are all lost. Work already handed to a server carries on there regardless.
 - **One file, including the XAML.** Splitting it up would make more of it testable.
 - **A patch window reboots only what the last scan says.** With **Nothing** chosen, or after restoring an overdue plan — where **Yes** means reboot now, so no scan runs first — a server patched since that scan reads `Reboot? = No` and is skipped. The countdown shows this before the night does: `0 of 5 need a reboot`.
@@ -231,7 +238,7 @@ Anything a callback needs to do therefore belongs in a named function. Function 
 - `Get-StatusColor` is dead code: defined, never called.
 - **Several paths have not come up in practice yet.** Each is covered by the tests, and none has been exercised against a live server:
   - importing from Active Directory;
-  - the deferred re-checks that follow an install time-out;
+  - the deferred re-checks that follow an install time-out, including the question to the server about an install that is still running;
   - the stale-password guard actually halting a run, including how well `Test-AuthFailure` recognises the wording the domain controllers really use - a formulation it does not match simply means the guard stays quiet;
   - holding a KB back, end to end, as far as the server skipping it;
   - the patch window, end to end: the timed start, the scan-before-next hand-over, and restoring a saved plan — including the rescan a restored scan plan performs. The dialog itself has been driven by a script (reordering, unticking, a bad time refused) and the prompts have been read from screenshots, but neither through a real window. The prompts' default buttons are not covered by the tests;

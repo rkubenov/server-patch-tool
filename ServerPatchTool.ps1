@@ -642,6 +642,7 @@ function Save-ServerList {
             LastScan       = $_.LastScan
             Details        = $_.Details
             UpdateList     = $_.UpdateList
+            InstallIssue   = $_.InstallIssue
         }
     })
     $data | ConvertTo-Json -Depth 5 | Set-Content -Path $script:DataFile -Encoding UTF8 -Force
@@ -673,6 +674,7 @@ function Load-ServerList {
                         if ($item.LastScan)            { $entry.LastScan       = $item.LastScan }
                         if ($item.Details)             { $entry.Details        = $item.Details }
                         if ($item.UpdateList)          { $entry.UpdateList     = @($item.UpdateList) }
+                        if ($item.InstallIssue)        { $entry.InstallIssue   = [string]$item.InstallIssue }
 
                         # A status like "Installing..." only means something
                         # while a job is behind it. After a restart there is
@@ -775,6 +777,9 @@ function New-ServerEntry {
         LastScan        = "-"
         Details         = ""
         UpdateList      = @()
+        # What went wrong in the last install, or "". Kept apart from Status and
+        # Details because the confirming scan rewrites both of those.
+        InstallIssue    = ""
     }
 }
 
@@ -1516,6 +1521,28 @@ $script:RunAsSystemScript = {
                 -ArgumentList $Payload, $TimeoutSeconds, $Operation -ScriptBlock {
                 param([string]$Code, [int]$Timeout, [string]$Op)
 
+                # A scan says nothing about an install that is still going: the
+                # update agent can answer a search while it works, and that
+                # answer would be read as the result. So the server is asked
+                # first. State, not existence: a task whose watch timed out
+                # stays registered on purpose after it has ended.
+                if ($Op -eq 'Scan') {
+                    $running = $null
+                    try {
+                        $running = Get-ScheduledTask -TaskName 'SPT_Install_*' -ErrorAction SilentlyContinue |
+                            Where-Object { $_.State -eq 'Running' } | Select-Object -First 1
+                    } catch { }
+                    if ($running) {
+                        return (@{
+                            Success        = $false
+                            InstallRunning = $true
+                            TaskName       = $running.TaskName
+                            Error          = "An install is still running on the server (task '$($running.TaskName)')"
+                            Message        = "Install still running"
+                        } | ConvertTo-Json -Depth 3)
+                    }
+                }
+
                 # -- Work directory writable only by SYSTEM and Administrators --
                 $workDir = Join-Path $env:ProgramData 'ServerPatchTool'
                 if (-not (Test-Path -LiteralPath $workDir)) {
@@ -1712,6 +1739,30 @@ function Load-ExcludedKB {
         Write-Log "Holding back $($script:ExcludedKB.Count) update(s): $(($script:ExcludedKB | ForEach-Object { "KB$_" }) -join ', ')"
     }
     return ,@($script:ExcludedKB)
+}
+
+# InputBox returns "" both for Cancel and for an emptied box, so an answer that
+# would clear the list cannot be taken at its word. The same goes for text with
+# no KB number in it. Split out so the tests can answer it.
+function Confirm-ClearExcludedKB {
+    $list = ($script:ExcludedKB | ForEach-Object { "KB$_" }) -join ', '
+    $answer = [System.Windows.MessageBox]::Show(
+        "No KB number was entered.`n`nStop holding back $list ? The next install will put them on.`n`nNo keeps the list as it is (the default).",
+        "Held-back KBs", [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning,
+        [System.Windows.MessageBoxResult]::No)
+    return ($answer -eq "Yes")
+}
+
+# Applies what the dialog returned. $false when the list was left alone.
+function Update-ExcludedKB {
+    param([string]$Text)
+    # Not wrapped in @(): the list comes back as one object, and would count as 1.
+    if ((ConvertTo-KBNumbers -Text $Text).Count -eq 0) {
+        if ($script:ExcludedKB.Count -eq 0) { return $false }
+        if (-not (Confirm-ClearExcludedKB)) { return $false }
+    }
+    Set-ExcludedKB -Text $Text | Out-Null
+    return $true
 }
 
 # Kept out of the button so the parse, the save and the log line can be
@@ -2106,6 +2157,9 @@ function Complete-InstallResult {
             Available      = $failed.ToString()
             RebootRequired = $reboot
             Details        = $details
+            InstallIssue   = if ($failed -gt 0) {
+                "$failed update(s) failed in the last install: $(@($Result.FailedTitles) -join '; ')"
+            } else { "" }
         }
         $level = if ($failed -gt 0) { "WARN" } else { "INFO" }
         Write-Log "$ServerName : $($Result.Message)$(if($Result.RebootRequired){' - reboot required'})" $level
@@ -2133,8 +2187,9 @@ function Complete-InstallResult {
         Add-PendingRecheck -ServerName $ServerName
     } else {
         Update-ServerEntry -ServerName $ServerName -Properties @{
-            Status  = "Error"
-            Details = "Install error: $($Result.Error)"
+            Status       = "Error"
+            Details      = "Install error: $($Result.Error)"
+            InstallIssue = "The last install ended in an error: $($Result.Error)"
         }
         Write-Log "$ServerName : Install failed - $($Result.Error)" "ERROR"
     }
@@ -2169,6 +2224,8 @@ function Complete-RebootMonitor {
                 Details        = "Server came back online at $(Get-Date -Format 'HH:mm:ss'). Re-scanning..."
             }
             Write-Log "$ServerName : Back online - starting post-reboot scan"
+            # Nothing survives a reboot, so there is no install left to ask about.
+            Remove-PendingRecheck -ServerName $ServerName
             # -NoProgress: this rescan belongs to the reboot batch that is
             # already being counted, not to a scan batch of its own.
             Invoke-ScanServer -ServerName $ServerName -NoProgress -ThenStepRebootQueue:$HandOnAfterScan
@@ -2333,6 +2390,90 @@ function Stop-AllOperations {
     Write-Log "${Reason}: $stopped job(s) cancelled, queues cleared" "WARN"
 }
 
+# Whether the last thing known about this server is an install nobody has seen
+# the end of. Asked before a scan overwrites the status that says so.
+function Test-InstallUnconfirmed {
+    param([string]$ServerName)
+    if (@($script:PendingRechecks | Where-Object { $_.ServerName -eq $ServerName }).Count -gt 0) { return $true }
+    $entry = $script:ServerData | Where-Object { $_.ServerName -eq $ServerName } | Select-Object -First 1
+    return [bool]($entry -and $entry.Status -eq "Still installing")
+}
+
+# Named, not folded into the scan's callback: it reads the row and the pending
+# re-checks, and a closure sees neither.
+function Complete-ScanResult {
+    param([string]$ServerName, $Result, [bool]$InstallUnconfirmed)
+
+    $r = $Result
+    if ($r.Success) {
+        $status = if ($r.Count -gt 0) { "Available ($($r.Count))" } else { "Up to date" }
+        $reboot = if ($r.RebootRequired) { "Yes" } else { "No" }
+        $details = if ($r.Count -gt 0) {
+            ($r.Updates | ForEach-Object { "KB$($_.KB): $($_.Title)" }) -join "; "
+        } else { "No pending updates" }
+
+        # The scan knows what is missing, not why. Without this, a failed
+        # install turned into an ordinary "Available (1)" a minute later and
+        # the failure code was gone from the grid and from every report. The
+        # status itself stays "Available", because that is what Install picks
+        # up for another try. Nothing outstanding and no reboot pending means
+        # the failure has been overtaken, and it is dropped.
+        $entry = $script:ServerData | Where-Object { $_.ServerName -eq $ServerName } | Select-Object -First 1
+        $issue = if ($entry) { [string]$entry.InstallIssue } else { "" }
+        if ($r.Count -eq 0 -and -not $r.RebootRequired) { $issue = "" }
+        if ($issue) { $details = "$issue. Scan: $details" }
+
+        Update-ServerEntry -ServerName $ServerName -Properties @{
+            Status         = $status
+            Available      = $r.Count.ToString()
+            RebootRequired = $reboot
+            LastScan       = (Get-Date -Format "yyyy-MM-dd HH:mm")
+            Details        = $details
+            UpdateList     = $r.Updates
+            InstallIssue   = $issue
+        }
+        Write-Log "$ServerName : $status$(if($r.RebootRequired){' (reboot required)'})"
+        # Answered. Left queued, the re-check would go on casting doubt on this
+        # server until it next came due.
+        if (@($script:PendingRechecks | Where-Object { $_.ServerName -eq $ServerName }).Count -gt 0) {
+            Remove-PendingRecheck -ServerName $ServerName
+            Write-Log "$ServerName : install confirmed as finished - $status"
+        }
+    } elseif ($r.InstallRunning) {
+        Update-ServerEntry -ServerName $ServerName -Properties @{
+            Status  = "Still installing"
+            Details = "$($r.Error). Re-checking every $($script:RecheckInterval) min."
+        }
+        Write-Log "$ServerName : $($r.Error)" "WARN"
+        # Starts the attempts afresh on purpose. They are there for a server
+        # that does not answer; this one did, and said it is still working.
+        Add-PendingRecheck -ServerName $ServerName
+    } else {
+        $errMsg = if ($r.Error -match "WinRM") { "WinRM connection failed" }
+                  elseif ($r.Error -match "Access") { "Access denied" }
+                  elseif ($r.Error -match "not found|resolve") { "Offline" }
+                  else { $r.Error }
+
+        if ($InstallUnconfirmed) {
+            # A scan that did not get through is no evidence that the install
+            # is over. "Error" would say it is, and an "Error" row is one a
+            # patch window is allowed to reboot.
+            Update-ServerEntry -ServerName $ServerName -Properties @{
+                Status  = "Still installing"
+                Details = "Not known whether the install has ended - the check failed: $errMsg"
+            }
+            Write-Log "$ServerName : could not check whether the install has ended - $errMsg" "WARN"
+        } else {
+            $displayStatus = if ($r.Error -match "not found|resolve") { "Offline" } else { "Error" }
+            Update-ServerEntry -ServerName $ServerName -Properties @{
+                Status  = $displayStatus
+                Details = "Error: $errMsg"
+            }
+            Write-Log "$ServerName : $errMsg" "ERROR"
+        }
+    }
+}
+
 function Invoke-ScanServer {
     # -ThenStepRebootQueue: a patch window scans each server after it comes back
     # and only then takes the next one down, so the scan is what hands the
@@ -2344,6 +2485,7 @@ function Invoke-ScanServer {
         return
     }
 
+    $unconfirmed = Test-InstallUnconfirmed -ServerName $ServerName
     Update-ServerEntry -ServerName $ServerName -Properties @{
         Status  = "Scanning..."
         Details = "Checking for available updates..."
@@ -2353,36 +2495,7 @@ function Invoke-ScanServer {
     $cred = Get-ServerCredential -ServerName $ServerName
     Start-AsyncJob -ScriptBlock $script:RunAsSystemScript -Arguments @($ServerName, $cred, $script:ScanPayload, $script:ScanTimeout, 'Scan') -OnComplete {
         param($result)
-        $r = $result | Select-Object -First 1
-        if ($r.Success) {
-            $status = if ($r.Count -gt 0) { "Available ($($r.Count))" } else { "Up to date" }
-            $reboot = if ($r.RebootRequired) { "Yes" } else { "No" }
-            $details = if ($r.Count -gt 0) {
-                ($r.Updates | ForEach-Object { "KB$($_.KB): $($_.Title)" }) -join "; "
-            } else { "No pending updates" }
-
-            Update-ServerEntry -ServerName $ServerName -Properties @{
-                Status         = $status
-                Available      = $r.Count.ToString()
-                RebootRequired = $reboot
-                LastScan       = (Get-Date -Format "yyyy-MM-dd HH:mm")
-                Details        = $details
-                UpdateList     = $r.Updates
-            }
-            Write-Log "$ServerName : $status$(if($r.RebootRequired){' (reboot required)'})"
-        } else {
-            $errMsg = if ($r.Error -match "WinRM") { "WinRM connection failed" }
-                      elseif ($r.Error -match "Access") { "Access denied" }
-                      elseif ($r.Error -match "not found|resolve") { "Offline" }
-                      else { $r.Error }
-
-            $displayStatus = if ($r.Error -match "not found|resolve") { "Offline" } else { "Error" }
-            Update-ServerEntry -ServerName $ServerName -Properties @{
-                Status  = $displayStatus
-                Details = "Error: $errMsg"
-            }
-            Write-Log "$ServerName : $errMsg" "ERROR"
-        }
+        Complete-ScanResult -ServerName $ServerName -Result ($result | Select-Object -First 1) -InstallUnconfirmed $unconfirmed
         if (-not $NoProgress) { Step-Progress }
         if ($ThenStepRebootQueue) { Step-RebootQueue }
     }.GetNewClosure()
@@ -2463,13 +2576,14 @@ function Start-InstallPreflight {
     param([string]$ServerName, [bool]$Sequential)
 
     Update-ServerEntry -ServerName $ServerName -Properties @{
-        Status    = "Checking..."
+        Status       = "Checking..."
         # Clear the count from the previous run. It is only written back when an
         # install succeeds, so leaving it meant a run that failed outright - a
         # dropped connection, a refusing update agent - kept showing yesterday's
         # number, as if those updates had just gone on.
-        Installed = "-"
-        Details   = "Checking disk space and the update agent before installing..."
+        Installed    = "-"
+        Details      = "Checking disk space and the update agent before installing..."
+        InstallIssue = ""
     }
 
     $cred = Get-ServerCredential -ServerName $ServerName
@@ -2953,12 +3067,32 @@ function Start-RebootParallel {
     }
 }
 
+# Separates the servers that can go down now from those in the middle of
+# something. "Reboot required" is not enough on its own: the flag may be left
+# from before an install that is running at this moment.
+function Split-RebootCandidates {
+    param([array]$Servers)
+    $busy = @($Servers | Where-Object { $_ -and $_.Status -in $script:PatchWindowBusy })
+    $note = if ($busy.Count -gt 0) {
+        "Left out because they are busy: " + (@($busy | ForEach-Object { "$($_.ServerName) ($($_.Status))" }) -join ', ')
+    } else { "" }
+    return [PSCustomObject]@{
+        Ready    = @($Servers | Where-Object { $_ -and $_.Status -notin $script:PatchWindowBusy })
+        BusyNote = $note
+    }
+}
+
 function Start-RebootBatch {
     param([array]$Servers, [string]$Label)
 
+    $split   = Split-RebootCandidates -Servers $Servers
+    $Servers = $split.Ready
+    $busyNote = if ($split.BusyNote) { "`n`n$($split.BusyNote)" } else { "" }
+
     if ($Servers.Count -eq 0) {
+        $none = if ($busyNote) { "No $Label server can be rebooted right now.$busyNote" } else { "No $Label servers require a reboot." }
         [System.Windows.MessageBox]::Show(
-            "No $Label servers require a reboot.",
+            $none,
             "No Reboot Needed", "OK", "Information"
         )
         return
@@ -2978,12 +3112,19 @@ function Start-RebootBatch {
     $modeLabel = if ($isSequential) { "sequentially (one-by-one, waiting for each to come back)" } else { "in parallel (all at once)" }
 
     $confirm = [System.Windows.MessageBox]::Show(
-        "Reboot $($Servers.Count) $Label server(s) $modeLabel ?`n`n$($Servers.ServerName -join ', ')`n`nThis will restart the servers!",
+        "Reboot $($Servers.Count) $Label server(s) $modeLabel ?`n`n$($Servers.ServerName -join ', ')$busyNote`n`nThis will restart the servers!",
         "Confirm Reboot",
         [System.Windows.MessageBoxButton]::YesNo,
         [System.Windows.MessageBoxImage]::Warning
     )
     if ($confirm -ne "Yes") { return }
+
+    # The question may have been open for a while, with jobs finishing and
+    # starting behind it.
+    $split   = Split-RebootCandidates -Servers $Servers
+    $Servers = $split.Ready
+    if ($split.BusyNote) { Write-Log "Reboot: $($split.BusyNote)" "WARN" }
+    if ($Servers.Count -eq 0) { return }
 
     Sync-RunspacePool
     Start-ProgressBatch -Total $Servers.Count
@@ -3279,6 +3420,18 @@ $script:AttentionStatuses = @("Error", "Blocked", "Offline", "Partially Online",
 # must not be the one thing the timeout suppresses.
 $script:BatchWatchBusy = @("Scanning...", "Checking...", "Installing...", "Rebooting...")
 
+# Why somebody should look at this server, or "" when nobody has to. The failed
+# install counts whatever the status says by now: the scan that follows it only
+# ever reports "Available".
+function Get-AttentionText {
+    param($Entry)
+    $detail = if     ($Entry.Status -in $script:AttentionStatuses) { "$($Entry.Details)" }
+              elseif ($Entry.InstallIssue)                         { "$($Entry.InstallIssue)" }
+              else                                                 { return "" }
+    if ($detail.Length -gt 200) { $detail = $detail.Substring(0, 200) + "..." }
+    return "$($Entry.Status)$(if ($detail) { " - $detail" })"
+}
+
 function Start-BatchWatch {
     param([string]$Kind, [string]$Label, [string[]]$Servers)
     # Nothing to report to: do not carry state nobody reads.
@@ -3304,10 +3457,9 @@ function Get-BatchReport {
             $attention.Add("$name : no longer in the server list") | Out-Null
             continue
         }
-        if ($entry.Status -in $script:AttentionStatuses) {
-            $detail = "$($entry.Details)"
-            if ($detail.Length -gt 200) { $detail = $detail.Substring(0, 200) + "..." }
-            $attention.Add("$name : $($entry.Status)$(if ($detail) { " - $detail" })") | Out-Null
+        $why = Get-AttentionText -Entry $entry
+        if ($why) {
+            $attention.Add("$name : $why") | Out-Null
         } elseif ($entry.RebootRequired -eq "Yes") {
             $awaiting.Add($name) | Out-Null
         }
@@ -3364,12 +3516,43 @@ function Complete-Notification {
 # Phases: Scanning -> Installing -> Waiting -> Rebooting. A plan made without
 # the scan-and-install step starts at Waiting. Reaching the reboot time moves
 # any phase on to Rebooting; servers still busy at that point are skipped.
+# A reboot time that went by while this computer slept leads to Overdue
+# instead, which does nothing until the operator answers.
 $script:PatchWindow     = $null
 $script:PatchWindowFile = Join-Path $script:CredDir "patch-window.json"
 
 # Statuses that mean a server is in the middle of something and must not be
 # rebooted underneath it.
 $script:PatchWindowBusy = @("Scanning...", "Checking...", "Installing...", "Still installing", "Rebooting...")
+
+# How long the tool may have been away from a reboot that was due before it has
+# to ask, in minutes.
+$script:PatchWindowGrace = 10
+
+# Holds off idle sleep for this process. The state belongs to the calling
+# thread and Windows drops it when the thread ends, so nothing outlives the
+# tool. Closing a lid or choosing Sleep still works - that is what the check in
+# Step-PatchWindow is for.
+function Set-KeepAwake {
+    param([bool]$On)
+    if (-not ('SptPower' -as [type])) {
+        Add-Type -TypeDefinition 'public static class SptPower { [System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags); }'
+    }
+    # ES_CONTINUOUS, with or without ES_SYSTEM_REQUIRED.
+    $flags = if ($On) { [uint32]2147483649 } else { [uint32]2147483648 }
+    if ([SptPower]::SetThreadExecutionState($flags) -eq 0) { throw "Windows refused the request" }
+}
+
+# Called wherever the plan is set or dropped.
+$script:KeepAwake = $false
+function Sync-KeepAwake {
+    $want = [bool]$script:PatchWindow
+    if ($want -eq $script:KeepAwake) { return }
+    $script:KeepAwake = $want
+    try { Set-KeepAwake -On $want } catch {
+        if ($want) { Write-Log "Could not keep this computer awake for the patch window: $($_.Exception.Message). Check its sleep settings." "WARN" }
+    }
+}
 
 # Validates what the dialog collected and turns it into a plan. Pure, so the
 # rules can be tested without a window.
@@ -3422,6 +3605,7 @@ function New-PatchWindowPlan {
         # Filled in when the reboots start; see Start-PatchWindowReboot.
         Skipped    = @()
         WaitLogged = $false
+        LastSeen   = $null       # when Step-PatchWindow last looked at it
     }
     return [PSCustomObject]@{ Ok = $true; Error = $null; Plan = $plan }
 }
@@ -3482,6 +3666,9 @@ function Get-PatchWindowBannerText {
     $n = @($Window.Servers).Count
     if ($Window.Phase -eq 'Rebooting') {
         return "Patch window: sequential reboot in progress ($(@($Window.Queued).Count) server(s))"
+    }
+    if ($Window.Phase -eq 'Overdue') {
+        return "Patch window: missed the reboot time $($Window.RebootAt.ToString('ddd dd.MM HH:mm')) - waiting for your answer"
     }
     $doing = switch ($Window.Phase) {
         'Scanning'   { "scanning" }
@@ -3588,6 +3775,7 @@ function Read-PatchWindow {
             Queued     = @()
             Skipped    = @()
             WaitLogged = $false
+            LastSeen   = $null
         }
     } catch {
         Write-Log "The saved patch window could not be read and was ignored: $($_.Exception.Message)" "WARN"
@@ -3600,6 +3788,7 @@ function Clear-PatchWindow {
     if (-not $script:PatchWindow) { return }
     $at = $script:PatchWindow.RebootAt.ToString('dd.MM HH:mm')
     $script:PatchWindow = $null
+    Sync-KeepAwake
     Save-PatchWindow
     Update-PatchWindowBanner
     Write-Log "Patch window for $at cancelled: $Reason" "WARN"
@@ -3608,6 +3797,7 @@ function Clear-PatchWindow {
 function Start-PatchWindow {
     param($Plan, [switch]$Restored)
     $script:PatchWindow = $Plan
+    Sync-KeepAwake
     Save-PatchWindow
     $what = if ($Restored) { "restored" } else { "set" }
     Write-Log "Patch window ${what}: sequential reboot at $($Plan.RebootAt.ToString('dd.MM.yyyy HH:mm')) - order: $(@($Plan.Servers) -join ', ')"
@@ -3706,6 +3896,13 @@ function Complete-PatchWindow {
             $attention += "$name : $state$(if ($detail) { " - $detail" })"
         }
     }
+    # Not rebooted is not the same as fine: an install that failed without
+    # asking for a reboot lands here as "no reboot needed".
+    foreach ($s in @($pw.Skipped)) {
+        $entry = $script:ServerData | Where-Object { $_.ServerName -eq $s.ServerName } | Select-Object -First 1
+        $why   = if ($entry) { Get-AttentionText -Entry $entry } else { "" }
+        if ($why) { $attention += "$($s.ServerName) : $why" }
+    }
 
     $summary = "Patch window finished: $(@($pw.Queued).Count) rebooted, $($clean.Count) clean, $($attention.Count) need attention, $(@($pw.Skipped).Count) skipped"
     Write-Log $summary $(if ($attention.Count -gt 0) { "WARN" } else { "INFO" })
@@ -3721,9 +3918,58 @@ function Complete-PatchWindow {
     Send-Notification -Event 'PatchWindow' -Summary $summary -Lines $mailLines | Out-Null
 
     $script:PatchWindow = $null
+    Sync-KeepAwake
     Save-PatchWindow
     Save-ServerList
     Update-PatchWindowBanner
+}
+
+# The reboot time went by while nothing here was running - the computer slept,
+# or the window was stuck. By now it may be the middle of the working day, so
+# the plan is held until somebody says what to do with it.
+function Suspend-PatchWindow {
+    param([datetime]$Now = (Get-Date))
+    $pw = $script:PatchWindow
+    $pw.Phase = 'Overdue'
+    $summary = "Patch window held: the reboot due at $($pw.RebootAt.ToString('dd.MM HH:mm')) was missed, no server was rebooted"
+    Write-Log "$summary. This computer was asleep or not responding; it is now $($Now.ToString('dd.MM HH:mm')) - waiting for an answer" "WARN"
+    Send-Notification -Event 'PatchWindow' -Summary $summary -Lines @(
+        "The tool is asking on screen whether to start the reboots now or drop the plan.") | Out-Null
+    Show-LatePatchWindowPrompt
+}
+
+# Queued rather than shown on the spot: this is called from the job timer, and
+# a message box opened inside a tick stops the timer until it is answered.
+function Show-LatePatchWindowPrompt {
+    $window.Dispatcher.BeginInvoke([action]{
+        try { Read-LatePatchWindowAnswer } catch { Write-Log "Patch window: $($_.Exception.Message)" "ERROR" }
+    }) | Out-Null
+}
+
+function Read-LatePatchWindowAnswer {
+    $pw = $script:PatchWindow
+    if (-not $pw -or $pw.Phase -ne 'Overdue') { return }
+    $text = "The patch window reboot was due at $($pw.RebootAt.ToString('dd.MM.yyyy HH:mm')), but this computer was asleep or not responding then. Nothing has been rebooted.`n`n" +
+            "Servers, in order:`n$(@($pw.Servers) -join ', ')`n`n" +
+            "Yes starts rebooting the servers that need it IMMEDIATELY, one by one.`n`nNo drops the plan (the default)."
+    $answer = [System.Windows.MessageBox]::Show($window, $text, "Patch Window Missed",
+        [System.Windows.MessageBoxButton]::YesNo, [System.Windows.MessageBoxImage]::Warning,
+        [System.Windows.MessageBoxResult]::No)
+    Complete-LatePatchWindow -Plan $pw -StartNow ($answer -eq "Yes")
+}
+
+function Complete-LatePatchWindow {
+    param($Plan, [bool]$StartNow, [datetime]$Now = (Get-Date))
+    # The answer belongs to the plan it was asked about, not to whatever is
+    # armed by the time it arrives.
+    if (-not [object]::ReferenceEquals($Plan, $script:PatchWindow) -or $Plan.Phase -ne 'Overdue') { return }
+    if ($StartNow) {
+        Write-Log "Patch window: starting late, as confirmed"
+        $Plan.LastSeen = $Now
+        $Plan.Phase    = 'Waiting'
+    } else {
+        Clear-PatchWindow -Reason "the reboot time was missed"
+    }
 }
 
 # Driven by the job timer.
@@ -3732,9 +3978,16 @@ function Step-PatchWindow {
     $pw = $script:PatchWindow
     if (-not $pw) { return }
 
-    if ($pw.Phase -ne 'Rebooting') {
+    # Time without a look at the plan, counted from when the reboot was due -
+    # not how late it is: waiting for a run started by hand is a good reason to
+    # be late, and the timer keeps ticking through that.
+    $since = if ($pw.LastSeen -and $pw.LastSeen -gt $pw.RebootAt) { $pw.LastSeen } else { $pw.RebootAt }
+    $away  = ($Now - $since).TotalMinutes
+    $pw.LastSeen = $Now
+
+    if ($pw.Phase -notin @('Rebooting', 'Overdue')) {
         if ($Now -ge $pw.RebootAt) {
-            Start-PatchWindowReboot
+            if ($away -gt $script:PatchWindowGrace) { Suspend-PatchWindow -Now $Now } else { Start-PatchWindowReboot }
         } elseif ($pw.Phase -eq 'Scanning') {
             if (-not (Test-PatchWindowBusy -Statuses @("Scanning..."))) {
                 if ($pw.Mode -eq 'ScanOnly') {
@@ -3770,7 +4023,8 @@ function Resume-PatchWindow {
 
     $when = $saved.RebootAt.ToString('dd.MM.yyyy HH:mm')
     $list = @($saved.Servers) -join ', '
-    if ($saved.RebootAt -gt (Get-Date)) {
+    $overdue = $saved.RebootAt -le (Get-Date)
+    if (-not $overdue) {
         # A plan that scanned is scanned again on restore: the grid is as old as
         # the session that closed, and a server patched by hand since then would
         # otherwise read "no reboot needed" and be skipped.
@@ -3790,9 +4044,11 @@ function Resume-PatchWindow {
     if ($answer -eq "Yes") {
         # An overdue plan is not scanned first: Yes there means "reboot now",
         # and the reboot starts on the next tick whatever the phase says.
-        if ($saved.Mode -eq 'ScanOnly' -and $saved.RebootAt -le (Get-Date)) {
+        if ($overdue) {
             $saved.Mode  = 'None'
             $saved.Phase = 'Waiting'
+            # The late start has just been agreed to; do not ask again.
+            $saved.LastSeen = Get-Date
         }
         Start-PatchWindow -Plan $saved -Restored
     } else {
@@ -4362,19 +4618,16 @@ $ui.btnTestCredential.Add_Click({
 $ui.btnHeldBackKB.Add_Click({
     $current = ($script:ExcludedKB | ForEach-Object { "KB$_" }) -join ', '
     $msg = "Updates to skip on every install, by KB number.`n`n" +
-           "Separate them however you like - KB5120238, 5034441 - and clear the box to hold back nothing.`n`n" +
+           "Separate them however you like - KB5120238, 5034441 - and clear the box to hold back nothing (you will be asked to confirm).`n`n" +
            "Anything that is not a KB number is dropped."
     try {
         $answer = [Microsoft.VisualBasic.Interaction]::InputBox($msg, "Held-back KBs", $current)
     } catch {
         return
     }
-    # An empty box is a real answer - it means hold nothing back - so it cannot
-    # simply be read as a cancelled dialog. InputBox returns "" for both, which
-    # is why Cancel is only honoured when the list was empty to begin with.
-    if (-not $answer -and -not $current) { return }
+    if (-not (Update-ExcludedKB -Text $answer)) { return }
 
-    $kept = Set-ExcludedKB -Text $answer
+    $kept = @($script:ExcludedKB | Where-Object { $_ })
     $shown = if ($kept.Count -gt 0) {
         ($kept | ForEach-Object { "KB$_" }) -join ', '
     } else { "nothing" }
