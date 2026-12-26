@@ -142,7 +142,9 @@ function Step-PendingRechecks { }
 # The tick reports every job's outcome to the stale-password guard and gives it
 # a chance to tear the run down. The guard has a section of its own further
 # down; here it only has to exist, so the tick can be tested on its own terms.
-function Register-JobAuthOutcome { param($Result) }
+function Register-JobAuthOutcome { param($Result, $State, [switch]$Gate) }
+function Get-LogonState { param($Credential) }
+function Clear-LogonGate { }
 function Step-AuthLockdown { }
 # Likewise the patch window and the run report, which the tick drives; both are
 # tested in sections of their own.
@@ -564,6 +566,11 @@ Section "Stale-password guard"
 # and just as importantly, must not stop it for a server that is merely down.
 # =============================================================================
 Invoke-Expression (Get-AssignmentText -VariablePath '$script:AuthFailureLimit')
+Invoke-Expression (Get-AssignmentText -VariablePath '$script:LogonTrustMinutes')
+Invoke-Expression (Get-AssignmentText -VariablePath '$script:LogonStates')
+foreach ($f in 'Get-LogonState', 'Test-LogonAccepted', 'Step-LogonGate', 'Complete-LogonProbe', 'Clear-LogonGate') {
+    Invoke-Expression (Get-FunctionText -Name $f)
+}
 Invoke-Expression (Get-FunctionText   -Name 'Test-AuthFailure')
 Invoke-Expression (Get-FunctionText   -Name 'Test-AccountLockedOut')
 Invoke-Expression (Get-FunctionText   -Name 'Register-JobAuthOutcome')
@@ -579,7 +586,11 @@ $script:StartedJobs = @()
 function Start-AsyncJob { param($ScriptBlock, $Arguments, $OnComplete) $script:StartedJobs += ,$Arguments }
 
 function Reset-Guard {
-    $script:AuthFailures    = 0
+    $script:LogonStates.Clear()
+    $script:CredA = New-TestCredential 'DOM1\user-a'
+    $script:CredB = New-TestCredential 'DOM2\user-b'
+    $script:StateA = Get-LogonState -Credential $script:CredA
+    $script:StateB = Get-LogonState -Credential $script:CredB
     $script:AuthHaltPending = $false
     $script:AuthHaltReason  = ""
     $script:Stopped = @(); $script:Notices = @(); $script:Logged = @()
@@ -604,40 +615,59 @@ Check "a bad password alone is not a lock"     (-not (Test-AccountLockedOut -Err
 
 Case "rejections add up until the run is halted"
 Reset-Guard
-Register-JobAuthOutcome -Result (New-JobResult -Success $false -ErrorText 'Access is denied.')
+Register-JobAuthOutcome -State $script:StateA -Result (New-JobResult -Success $false -ErrorText 'Access is denied.')
 Check "one rejection is not enough"            (-not $script:AuthHaltPending)
-Check "but it was counted"                     ($script:AuthFailures -eq 1)
-Register-JobAuthOutcome -Result (New-JobResult -Success $false -ErrorText 'Access is denied.')
+Check "but it was counted"                     ($script:StateA.Failures -eq 1)
+Register-JobAuthOutcome -State $script:StateA -Result (New-JobResult -Success $false -ErrorText 'Access is denied.')
 Check "reaching the limit arms the halt"       ($script:AuthHaltPending)
 Check "the reason quotes the count"            ($script:AuthHaltReason -match "$($script:AuthFailureLimit) logons")
 
 Case "a server that answers proves the password and clears the count"
 Reset-Guard
-Register-JobAuthOutcome -Result (New-JobResult -Success $false -ErrorText 'Access is denied.')
-Register-JobAuthOutcome -Result (New-JobResult -Success $true)
-Check "the count went back to zero"            ($script:AuthFailures -eq 0)
-Register-JobAuthOutcome -Result (New-JobResult -Success $false -ErrorText 'Access is denied.')
+Register-JobAuthOutcome -State $script:StateA -Result (New-JobResult -Success $false -ErrorText 'Access is denied.')
+Register-JobAuthOutcome -State $script:StateA -Result (New-JobResult -Success $true)
+Check "the count went back to zero"            ($script:StateA.Failures -eq 0)
+Register-JobAuthOutcome -State $script:StateA -Result (New-JobResult -Success $false -ErrorText 'Access is denied.')
 Check "so the next rejection does not halt"    (-not $script:AuthHaltPending)
 
 Case "a server that is merely unreachable costs nothing"
 Reset-Guard
-Register-JobAuthOutcome -Result (New-JobResult -Success $false -ErrorText 'the server name cannot be resolved')
-Register-JobAuthOutcome -Result (New-JobResult -Success $false -ErrorText 'the server name cannot be resolved')
-Check "nothing was counted"                    ($script:AuthFailures -eq 0)
+Register-JobAuthOutcome -State $script:StateA -Result (New-JobResult -Success $false -ErrorText 'the server name cannot be resolved')
+Register-JobAuthOutcome -State $script:StateA -Result (New-JobResult -Success $false -ErrorText 'the server name cannot be resolved')
+Check "nothing was counted"                    ($script:StateA.Failures -eq 0)
 Check "the run was not halted"                 (-not $script:AuthHaltPending)
 
 Case "an account already locked stops the run at once"
 Reset-Guard
-Register-JobAuthOutcome -Result (New-JobResult -Success $false -ErrorText 'The referenced account is currently locked out.')
+Register-JobAuthOutcome -State $script:StateA -Result (New-JobResult -Success $false -ErrorText 'The referenced account is currently locked out.')
 Check "one report is enough"                   ($script:AuthHaltPending)
 Check "the reason says what happened"          ($script:AuthHaltReason -match 'locked out')
 
 Case "a deliberate probe from the Test button never arms the guard"
 Reset-Guard
-Register-JobAuthOutcome -Result (New-JobResult -Success $false -ErrorText 'Access is denied.' -Probe)
-Register-JobAuthOutcome -Result (New-JobResult -Success $false -ErrorText 'Access is denied.' -Probe)
-Check "nothing was counted"                    ($script:AuthFailures -eq 0)
+Register-JobAuthOutcome -State $script:StateA -Result (New-JobResult -Success $false -ErrorText 'Access is denied.' -Probe)
+Register-JobAuthOutcome -State $script:StateA -Result (New-JobResult -Success $false -ErrorText 'Access is denied.' -Probe)
+Check "nothing was counted"                    ($script:StateA.Failures -eq 0)
 Check "the run was not halted"                 (-not $script:AuthHaltPending)
+
+Case "accounts are counted apart"
+Reset-Guard
+$bad = New-JobResult -Success $false -ErrorText 'Access is denied.'
+foreach ($i in 1..2) {
+    Register-JobAuthOutcome -State $script:StateB -Result $bad
+    Register-JobAuthOutcome -State $script:StateA -Result (New-JobResult -Success $true)
+}
+Check "another account does not clear it"      ($script:AuthHaltPending)
+Check "the reason names the right one"         ($script:AuthHaltReason -match 'user-b')
+Reset-Guard
+Register-JobAuthOutcome -State $script:StateA -Result $bad
+Register-JobAuthOutcome -State $script:StateB -Result $bad
+Check "one rejection each is not two in a row" (-not $script:AuthHaltPending)
+
+Case "a refusal that was not a server logon does not count"
+Reset-Guard
+foreach ($i in 1..3) { Register-JobAuthOutcome -Result (New-JobResult -Success $false -ErrorText '5.7.1 Relay access denied') }
+Check "a mail relay cannot halt a run"         (-not $script:AuthHaltPending)
 
 Case "the halt tears the run down once, then re-arms"
 Reset-Guard
@@ -649,9 +679,112 @@ Check "the halt is not blamed on the user"     ($script:Stopped[0] -notmatch 'by
 Check "the operator was told"                  ($script:Notices.Count -eq 1)
 Check "the advice names Change Password"       ($script:Notices[0] -match 'Change Password')
 Check "and names Test"                         ($script:Notices[0] -match 'Test')
-Check "the guard is armed again"               ((-not $script:AuthHaltPending) -and $script:AuthFailures -eq 0)
+Check "the guard is armed again"               ((-not $script:AuthHaltPending) -and $script:LogonStates.Count -eq 0)
 Check "a second call does nothing"             ((Step-AuthLockdown) -eq $false)
 Check "and stopped nothing twice"              ($script:Stopped.Count -eq 1)
+
+# -- One server first, the rest after -----------------------------------------
+# The real runner, the real tick and a real pool; only what a job does on the
+# server is replaced, by scripts that write down that they logged on.
+$startStub = ${function:Start-AsyncJob}
+Invoke-Expression (Get-FunctionText -Name 'Start-AsyncJob')
+$script:RunspacePool = [RunspaceFactory]::CreateRunspacePool(1, 10)
+$script:RunspacePool.Open()
+$script:CredentialTestScript = {
+    param($ServerName, $Credential)
+    [AppDomain]::CurrentDomain.GetData('spt-log').Enqueue("probe $ServerName")
+    $mode = [AppDomain]::CurrentDomain.GetData('spt-mode')
+    Start-Sleep -Milliseconds 100
+    $err = if ($mode -eq 'stale') { 'Access is denied.' } elseif ($ServerName -like 'dead*') { 'the server name cannot be resolved' } else { '' }
+    [PSCustomObject]@{ Success = (-not $err); Error = $err; Probe = $true }
+}
+$work = {
+    param($ServerName, $Credential)
+    [AppDomain]::CurrentDomain.GetData('spt-log').Enqueue("work $ServerName")
+    [PSCustomObject]@{ Success = $true; Error = '' }
+}
+function Reset-Gate {
+    param([string]$Mode = 'good')
+    Reset-Guard
+    $script:ActiveJobs.Clear()
+    $script:Done = New-Object System.Collections.ArrayList
+    [AppDomain]::CurrentDomain.SetData('spt-log', (New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'))
+    [AppDomain]::CurrentDomain.SetData('spt-mode', $Mode)
+}
+function Start-Work {
+    param([string[]]$Servers, $Credential = $script:CredA)
+    foreach ($name in $Servers) {
+        $done = $script:Done
+        Start-AsyncJob -ScriptBlock $work -Arguments @($name, $Credential) `
+                       -State (Get-LogonState -Credential $Credential) -HoldFor $name -OnComplete {
+            param($result)
+            $done.Add([PSCustomObject]@{ Server = $name; Result = ($result | Select-Object -First 1) }) | Out-Null
+        }.GetNewClosure()
+    }
+}
+function Wait-Work {
+    $until = (Get-Date).AddSeconds(20)
+    while ($script:ActiveJobs.Count -gt 0 -and $script:Stopped.Count -eq 0 -and (Get-Date) -lt $until) {
+        Invoke-Tick
+        Start-Sleep -Milliseconds 20
+    }
+}
+function Get-Seen { param([string]$Like) @([AppDomain]::CurrentDomain.GetData('spt-log').ToArray() | Where-Object { $_ -like $Like }) }
+$ten = @(1..10 | ForEach-Object { "srv-$_" })
+
+Case "a stale password costs two logons, however many servers run at once"
+Reset-Gate -Mode 'stale'
+Start-Work -Servers $ten
+Wait-Work
+Check "the run was halted"                     ($script:Stopped.Count -eq 1)
+Check "exactly two logons were spent"          ((Get-Seen '*').Count -eq 2)
+Check "and none of the work was started"       ((Get-Seen 'work*').Count -eq 0)
+
+Case "a good password lets all of them through"
+Reset-Gate
+Start-Work -Servers $ten
+Check "until then all of them are active"      (@($script:ActiveJobs | Where-Object { $_.HeldFor }).Count -eq 10)
+Wait-Work
+Check "every server did its work once"         ((Get-Seen 'work*').Count -eq 10)
+Check "every result arrived"                   (@($script:Done | Where-Object { $_.Result.Success }).Count -eq 10)
+Check "only two were asked first"              ((Get-Seen 'probe*').Count -eq 2)
+Check "nothing is left waiting"                ($script:ActiveJobs.Count -eq 0 -and $script:StateA.Held.Count -eq 0 -and $script:StateA.Probing -eq 0)
+
+Case "an accepted logon vouches for the next run, for a while"
+Start-Work -Servers 'srv-11'
+Wait-Work
+Check "no second check is made"                ((Get-Seen 'probe*').Count -eq 2)
+$script:StateA.AcceptedAt = (Get-Date).AddMinutes(-$script:LogonTrustMinutes - 1)
+Start-Work -Servers 'srv-12'
+Wait-Work
+Check "later it is checked again"              ((Get-Seen 'probe srv-12').Count -eq 1)
+Start-Work -Servers 'srv-13' -Credential (New-TestCredential 'DOM1\user-a')
+Wait-Work
+Check "and at once after a password change"    ((Get-Seen 'probe srv-13').Count -eq 1)
+Start-Work -Servers 'srv-14' -Credential $script:CredB
+Wait-Work
+Check "another account is checked by itself"   ((Get-Seen 'probe srv-14').Count -eq 1)
+Check "all of them did their work"             ((Get-Seen 'work*').Count -eq 14)
+
+Case "servers that are down do not hold up the rest"
+Reset-Gate
+Start-Work -Servers @('dead-1', 'dead-2', 'dead-3', 'srv-1', 'srv-2')
+Wait-Work
+Check "each reports its own error"             (@($script:Done | Where-Object { $_.Server -like 'dead*' -and $_.Result.Error -match 'cannot be resolved' }).Count -eq 3)
+Check "the others did their work"              ((Get-Seen 'work*').Count -eq 2)
+Check "nothing was counted against the account" ($script:Stopped.Count -eq 0 -and $script:StateA.Failures -eq 0)
+$script:RunspacePool.Dispose()
+$script:ActiveJobs.Clear()
+Set-Item function:Start-AsyncJob $startStub
+# The sections below pass names in place of credentials.
+function Get-LogonState { param($Credential) }
+function Clear-LogonGate { }
+
+Case "everything a batch runs goes through the check"
+$source = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'ServerPatchTool.ps1') -Raw
+$calls  = @([regex]::Matches($source, 'Start-AsyncJob -ScriptBlock \$script:(RunAsSystem|Preflight|Reboot)Script[^{]*\{') | ForEach-Object { $_.Value })
+Check "scan, pre-flight, install, 3 reboots"   ($calls.Count -eq 6)
+Check "each names its account and server"      (@($calls | Where-Object { $_ -match '-State \(Get-LogonState -Credential \$cred\) -HoldFor \$' }).Count -eq 6)
 
 
 # =============================================================================
@@ -2187,6 +2320,27 @@ Check "so is one whose re-check was stopped"   ($script:ServerData[1].Status -eq
 Check "an ordinary scan is just cancelled"     ($script:ServerData[2].Status -eq 'Cancelled')
 Check "Reboot All takes neither install"       (((Split-RebootCandidates -Servers @($script:ServerData)).Ready.ServerName -join ',') -eq 'SRV-C')
 Check "and nothing is re-checked after Stop"   ($script:PendingRechecks.Count -eq 0)
+Set-Item function:Update-ServerEntry $rowUpdateStub
+
+Case "Stop knows which servers were never reached"
+Reset-Pw
+Set-PwGrid @(
+    @('SRV-A', 'Rebooting...', 'Yes'),
+    @('SRV-B', 'Rebooting...', 'Yes'),
+    @('SRV-C', 'Checking...',  'Yes'))
+$script:ActiveJobs.Clear()
+$script:ActiveJobs.Add([PSCustomObject]@{ HeldFor = '' })
+$script:ActiveJobs.Add([PSCustomObject]@{ HeldFor = 'SRV-B' })
+$script:ActiveJobs.Add([PSCustomObject]@{ HeldFor = 'SRV-C' })
+function Update-ServerEntry {
+    param([string]$ServerName, [hashtable]$Properties)
+    $row = $script:ServerData | Where-Object { $_.ServerName -eq $ServerName }
+    foreach ($k in $Properties.Keys) { $row.$k = $Properties[$k] }
+}
+Stop-AllOperations -Reason 'Stopped by user'
+Check "an issued reboot is still reported"     ($script:ServerData[0].Status -eq 'Rebooting (unmonitored)')
+Check "one that waited is just cancelled"      ($script:ServerData[1].Status -eq 'Cancelled')
+Check "so is a waiting install"                ($script:ServerData[2].Status -eq 'Cancelled')
 Set-Item function:Update-ServerEntry $rowUpdateStub
 
 Case "closing the tool does not declare it over either"

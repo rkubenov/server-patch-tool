@@ -1061,10 +1061,12 @@ function Ensure-Credential {
 # A password rotated in the domain but not here is fired at every server in the
 # batch at once, and each rejection is a bad logon against the same account. A
 # fifty-server scan therefore walks straight into the domain lockout policy and
-# locks the very account the maintenance window depends on. These counters stop
-# the run before the policy does.
-$script:AuthFailureLimit = 2       # rejections tolerated before the run is halted
-$script:AuthFailures     = 0
+# locks the very account the maintenance window depends on. So an account is
+# tried on a server or two first, the rest wait for the answer, and rejections
+# stop the run before the policy does.
+$script:AuthFailureLimit  = 2      # rejections tolerated before the run is halted
+$script:LogonTrustMinutes = 15     # how long an accepted logon vouches for the next
+$script:LogonStates       = @{}
 $script:AuthHaltPending  = $false
 $script:AuthHaltReason   = ""
 
@@ -1087,6 +1089,102 @@ function Test-AccountLockedOut {
     return [bool]($ErrorText -match 'locked out|0x80070775')
 }
 
+# What is known about one account. Kept per account: a success of one says
+# nothing about the password of another. A changed password is a new credential
+# object, and starts from nothing.
+function Get-LogonState {
+    param($Credential)
+    if (-not $Credential) { return $null }
+    $key   = $Credential.UserName.ToLowerInvariant()
+    $state = $script:LogonStates[$key]
+    if (-not $state -or -not [object]::ReferenceEquals($state.Credential, $Credential)) {
+        $state = [PSCustomObject]@{
+            Credential = $Credential
+            Failures   = 0
+            AcceptedAt = $null
+            Probing    = 0
+            Held       = [System.Collections.Generic.List[PSObject]]::new()
+        }
+        $script:LogonStates[$key] = $state
+    }
+    return $state
+}
+
+function Test-LogonAccepted {
+    param($State)
+    return [bool]($State.AcceptedAt -and
+        ((Get-Date) - $State.AcceptedAt).TotalMinutes -lt $script:LogonTrustMinutes)
+}
+
+# Moves the jobs waiting for an account: all of them once it has been accepted,
+# otherwise only as many logon checks as may still be rejected. The check is a
+# logon and nothing more, so nobody waits for a whole scan to learn the answer.
+function Step-LogonGate {
+    param($State)
+
+    if (Test-LogonAccepted -State $State) {
+        foreach ($job in @($State.Held)) {
+            $State.Held.Remove($job) | Out-Null
+            $job.HeldFor = ""
+            $job.Handle  = $job.PowerShell.BeginInvoke()
+        }
+        return
+    }
+    if ($script:AuthHaltPending) { return }
+
+    foreach ($job in @($State.Held | Where-Object { -not $_.Probed })) {
+        if ($State.Failures + $State.Probing -ge $script:AuthFailureLimit) { return }
+        $job.Probed = $true
+        $State.Probing++
+        if ($State.Held.Count -gt 1) {
+            Write-Log "$($job.HeldFor) : checking that '$($State.Credential.UserName)' is accepted, other servers wait for the answer"
+        }
+        Start-AsyncJob -ScriptBlock $script:CredentialTestScript -Arguments @($job.HeldFor, $State.Credential) `
+                       -State $State -Gate -OnComplete {
+            param($result)
+            Complete-LogonProbe -State $State -Job $job -Result ($result | Select-Object -First 1)
+        }.GetNewClosure()
+    }
+}
+
+# A server that failed the check gets that error as the result of its job. The
+# job itself is not run: it would only spend one more logon to say the same.
+function Complete-LogonProbe {
+    param($State, $Job, $Result)
+
+    $State.Probing--
+    try {
+        if (-not ($Result -and $Result.Success)) {
+            $State.Held.Remove($Job) | Out-Null
+            $script:ActiveJobs.Remove($Job) | Out-Null
+            $Job.PowerShell.Dispose()
+            $why = if ($Result -and $Result.Error) { $Result.Error } else { "the logon check returned nothing" }
+            if ($Job.OnComplete) {
+                & $Job.OnComplete ([PSCustomObject]@{
+                    Success        = $false
+                    Updates        = @()
+                    Count          = 0
+                    InstalledCount = 0
+                    FailedCount    = 0
+                    RebootRequired = $false
+                    Error          = $why
+                    Message        = "Logon check failed"
+                })
+            }
+        }
+    } finally {
+        Step-LogonGate -State $State
+    }
+}
+
+# Stop has dropped the jobs; what is known about the accounts stays.
+function Clear-LogonGate {
+    foreach ($state in @($script:LogonStates.Values)) {
+        $state.Held.Clear()
+        $state.Probing = 0
+    }
+}
+
 # Reads the outcome of one finished job. Every operation returns the same
 # Success/Error shape, so hooking this into the job timer covers scans,
 # installs and reboots at once - and anything added later for free.
@@ -1095,8 +1193,11 @@ function Test-AccountLockedOut {
 # tick's completion callbacks are closures, and a $script: counter updated
 # inside one sets a copy that nobody ever reads.
 function Register-JobAuthOutcome {
-    param($Result)
+    # State: the account the job logged on with. Without one it was not a logon
+    # to a server - a mail relay refusing a message must not stop a run.
+    param($Result, $State, [switch]$Gate)
 
+    if (-not $State) { return }
     $r = $Result | Select-Object -First 1
     if (-not $r) { return }
     if (-not ($r.PSObject.Properties.Name -contains 'Success')) { return }
@@ -1104,27 +1205,29 @@ function Register-JobAuthOutcome {
     # A success is proof the password is good. Whatever was counted before was
     # about those servers rather than the account, so the budget goes back full.
     if ($r.Success) {
-        $script:AuthFailures = 0
+        $State.Failures   = 0
+        $State.AcceptedAt = Get-Date
         return
     }
 
     if (-not (Test-AuthFailure -ErrorText $r.Error)) { return }
+    $State.AcceptedAt = $null
 
     # A deliberate one-off probe from the Test button must not arm the guard:
     # the operator is watching that result, and a single logon is the whole
-    # point of the check.
-    if ($r.Probe) { return }
+    # point of the check. The same check made ahead of a run does count.
+    if ($r.Probe -and -not $Gate) { return }
 
     if (Test-AccountLockedOut -ErrorText $r.Error) {
         $script:AuthHaltPending = $true
-        $script:AuthHaltReason  = "the account is already locked out"
+        $script:AuthHaltReason  = "the account '$($State.Credential.UserName)' is already locked out"
         return
     }
 
-    $script:AuthFailures++
-    if ($script:AuthFailures -ge $script:AuthFailureLimit) {
+    $State.Failures++
+    if ($State.Failures -ge $script:AuthFailureLimit) {
         $script:AuthHaltPending = $true
-        $script:AuthHaltReason  = "$($script:AuthFailures) logons in a row were rejected"
+        $script:AuthHaltReason  = "$($State.Failures) logons in a row as '$($State.Credential.UserName)' were rejected"
     }
 }
 
@@ -1146,9 +1249,9 @@ function Step-AuthLockdown {
     # and a guard that stayed tripped would be no guard at all.
     $script:AuthHaltPending = $false
     $script:AuthHaltReason  = ""
-    $script:AuthFailures    = 0
 
     Stop-AllOperations -Reason "Halted because $reason"
+    $script:LogonStates.Clear()
     $text = "The run was stopped because $reason. " +
             "Every rejected logon spends part of the domain lockout budget for this account, " +
             "and the rest of the batch would have spent the remainder. " +
@@ -1187,7 +1290,8 @@ function Invoke-CredentialTest {
     Write-Log "Testing credential '$Label' against $ServerName"
     Update-StatusBar "Testing credential against $ServerName..."
 
-    Start-AsyncJob -ScriptBlock $script:CredentialTestScript -Arguments @($ServerName, $cred) -OnComplete {
+    Start-AsyncJob -ScriptBlock $script:CredentialTestScript -Arguments @($ServerName, $cred) `
+                   -State (Get-LogonState -Credential $cred) -OnComplete {
         param($result)
         Complete-CredentialTest -Label $Label -ServerName $ServerName -Result $result
     }.GetNewClosure()
@@ -2015,11 +2119,18 @@ $script:RebootMonitorScript = {
 }
 
 # -- Async Job Runner ----------------------------------------------------------
+# -State:    the account the job logs on to a server with, see Get-LogonState.
+# -HoldFor:  the server it goes to. The job then waits until that account is
+#            known to be good. Required for anything a batch runs.
+# -Gate:     the job is the check the others are waiting for.
 function Start-AsyncJob {
     param(
         [ScriptBlock]$ScriptBlock,
         [object[]]$Arguments,
-        [ScriptBlock]$OnComplete
+        [ScriptBlock]$OnComplete,
+        $State,
+        [string]$HoldFor,
+        [switch]$Gate
     )
 
     $ps = [PowerShell]::Create()
@@ -2029,13 +2140,23 @@ function Start-AsyncJob {
         $ps.AddArgument($arg) | Out-Null
     }
 
-    $handle = $ps.BeginInvoke()
-
-    $script:ActiveJobs.Add([PSCustomObject]@{
+    # A waiting job is listed as active, so Stop reaches it and nothing takes
+    # the run for finished; its handle just never completes.
+    $hold = [bool]($HoldFor -and $State -and -not (Test-LogonAccepted -State $State))
+    $job  = [PSCustomObject]@{
         PowerShell = $ps
-        Handle     = $handle
+        Handle     = if ($hold) { [PSCustomObject]@{ IsCompleted = $false } } else { $ps.BeginInvoke() }
         OnComplete = $OnComplete
-    })
+        State      = $State
+        Gate       = [bool]$Gate
+        HeldFor    = if ($hold) { $HoldFor } else { "" }
+        Probed     = $false
+    }
+    $script:ActiveJobs.Add($job)
+    if ($hold) {
+        $State.Held.Add($job)
+        Step-LogonGate -State $State
+    }
 }
 
 # Timer to check for completed async jobs
@@ -2132,7 +2253,7 @@ $script:JobTimer.Add_Tick({
             # Before the callback, not after: the callback may start the next
             # server, and a rejected logon should be counted before another one
             # is spent.
-            Register-JobAuthOutcome -Result $result
+            Register-JobAuthOutcome -Result $result -State $job.State -Gate:([bool]$job.Gate)
             if ($job.OnComplete) {
                 & $job.OnComplete $result
             }
@@ -2428,18 +2549,30 @@ function Stop-AllOperations {
     # is reported by the guard that raised it.
     $script:BatchWatch = $null
 
+    # Jobs that were still waiting for the logon check: nothing reached these
+    # servers, whatever the row says.
+    $untouched = @($script:ActiveJobs | Where-Object { $_.HeldFor } | ForEach-Object { $_.HeldFor })
+
     $stopped = $script:ActiveJobs.Count
     foreach ($job in @($script:ActiveJobs)) {
         try { $job.PowerShell.Stop() }    catch { }
         try { $job.PowerShell.Dispose() } catch { }
     }
     $script:ActiveJobs.Clear()
+    Clear-LogonGate
 
     $script:ProgressTotal = 0
     $script:ProgressDone  = 0
     Show-Progress -Visible $false
 
     foreach ($s in @($script:ServerData)) {
+        if ($s.ServerName -in $untouched -and $s.ServerName -notin $unconfirmed) {
+            Update-ServerEntry -ServerName $s.ServerName -Properties @{
+                Status  = "Cancelled"
+                Details = "Stopped while waiting for the logon check. Nothing was sent to the server."
+            }
+            continue
+        }
         switch -Wildcard ($s.Status) {
             "Scanning*" {
                 if ($s.ServerName -in $unconfirmed) {
@@ -2578,7 +2711,8 @@ function Invoke-ScanServer {
     Write-Log "Scanning $ServerName for updates..."
 
     $cred = Get-ServerCredential -ServerName $ServerName
-    Start-AsyncJob -ScriptBlock $script:RunAsSystemScript -Arguments @($ServerName, $cred, $script:ScanPayload, $script:ScanTimeout, 'Scan') -OnComplete {
+    Start-AsyncJob -ScriptBlock $script:RunAsSystemScript -Arguments @($ServerName, $cred, $script:ScanPayload, $script:ScanTimeout, 'Scan') `
+                   -State (Get-LogonState -Credential $cred) -HoldFor $ServerName -OnComplete {
         param($result)
         Complete-ScanResult -ServerName $ServerName -Result ($result | Select-Object -First 1) -InstallUnconfirmed $unconfirmed
         if (-not $NoProgress) { Step-Progress }
@@ -2672,7 +2806,8 @@ function Start-InstallPreflight {
     }
 
     $cred = Get-ServerCredential -ServerName $ServerName
-    Start-AsyncJob -ScriptBlock $script:PreflightScript -Arguments @($ServerName, $cred) -OnComplete {
+    Start-AsyncJob -ScriptBlock $script:PreflightScript -Arguments @($ServerName, $cred) `
+                   -State (Get-LogonState -Credential $cred) -HoldFor $ServerName -OnComplete {
         param($result)
         Complete-InstallPreflight -ServerName $ServerName -Sequential $Sequential -Result ($result | Select-Object -First 1)
     }.GetNewClosure()
@@ -2725,7 +2860,8 @@ function Start-InstallJob {
     Write-Log "Installing updates on $ServerName$mode$holding"
 
     $cred = Get-ServerCredential -ServerName $ServerName
-    Start-AsyncJob -ScriptBlock $script:RunAsSystemScript -Arguments @($ServerName, $cred, (Get-InstallPayload), (Get-InstallTimeout), 'Install') -OnComplete {
+    Start-AsyncJob -ScriptBlock $script:RunAsSystemScript -Arguments @($ServerName, $cred, (Get-InstallPayload), (Get-InstallTimeout), 'Install') `
+                   -State (Get-LogonState -Credential $cred) -HoldFor $ServerName -OnComplete {
         param($result)
         Complete-InstallResult -ServerName $ServerName -Result ($result | Select-Object -First 1)
         if ($Sequential) { Step-SequentialInstallQueue }
@@ -2759,7 +2895,8 @@ function Invoke-RebootServer {
     Write-Log "Rebooting $ServerName..."
 
     $cred = Get-ServerCredential -ServerName $ServerName
-    Start-AsyncJob -ScriptBlock $script:RebootScript -Arguments @($ServerName, $cred) -OnComplete {
+    Start-AsyncJob -ScriptBlock $script:RebootScript -Arguments @($ServerName, $cred) `
+                   -State (Get-LogonState -Credential $cred) -HoldFor $ServerName -OnComplete {
         param($result)
         $r = $result | Select-Object -First 1
         if ($r.Success) {
@@ -2828,7 +2965,8 @@ $ui.btnBrowseAD.Add_Click({
     Write-Log "Querying Active Directory for servers..."
     Update-StatusBar "Querying Active Directory..."
 
-    Start-AsyncJob -ScriptBlock {
+    $cred = if ($script:DefaultCredentialLabel) { $script:Credentials[$script:DefaultCredentialLabel] } else { $null }
+    Start-AsyncJob -State (Get-LogonState -Credential $cred) -ScriptBlock {
         param([string]$OU, [PSCredential]$Credential)
         try {
             $params = @{
@@ -2846,7 +2984,7 @@ $ui.btnBrowseAD.Add_Click({
         } catch {
             return [PSCustomObject]@{ Success = $false; Servers = @(); Error = $_.Exception.Message }
         }
-    } -Arguments @($ou, $(if($script:DefaultCredentialLabel){$script:Credentials[$script:DefaultCredentialLabel]}else{$null})) -OnComplete {
+    } -Arguments @($ou, $cred) -OnComplete {
         param($result)
         Complete-ADImport -Result ($result | Select-Object -First 1)
     }
@@ -3091,7 +3229,8 @@ function Invoke-RebootServerSequential {
     }
     Write-Log "Rebooting $ServerName (sequential mode)..."
 
-    Start-AsyncJob -ScriptBlock $script:RebootScript -Arguments @($ServerName, $cred) -OnComplete {
+    Start-AsyncJob -ScriptBlock $script:RebootScript -Arguments @($ServerName, $cred) `
+                   -State (Get-LogonState -Credential $cred) -HoldFor $ServerName -OnComplete {
         param($result)
         $r = $result | Select-Object -First 1
         if ($r.Success) {
@@ -3128,7 +3267,8 @@ function Start-RebootParallel {
         Write-Log "Rebooting $($s.ServerName)..."
 
         $cred = Get-ServerCredential -ServerName $s.ServerName
-        Start-AsyncJob -ScriptBlock $script:RebootScript -Arguments @($s.ServerName, $cred) -OnComplete {
+        Start-AsyncJob -ScriptBlock $script:RebootScript -Arguments @($s.ServerName, $cred) `
+                       -State (Get-LogonState -Credential $cred) -HoldFor $s.ServerName -OnComplete {
             param($result)
             $r = $result | Select-Object -First 1
             $sn = $s.ServerName
