@@ -1552,24 +1552,64 @@ $script:RunAsSystemScript = {
                 }
 
                 # -- Work directory writable only by SYSTEM and Administrators --
-                $workDir = Join-Path $env:ProgramData 'ServerPatchTool'
-                if (-not (Test-Path -LiteralPath $workDir)) {
-                    New-Item -ItemType Directory -Path $workDir -Force | Out-Null
-                }
-                # Re-assert the ACL on every run: the directory may have been
-                # pre-created by someone else with looser permissions. Well-known
-                # SIDs are used so this also holds on localised Windows.
+                # Any user may create folders in %ProgramData%, so one that is
+                # already there may be a trap: a junction to a folder of theirs,
+                # which the ACL below would not reach, or a folder they own.
+                # Neither is repaired, only refused - SYSTEM runs what is in it.
+                # Well-known SIDs are used so this holds on localised Windows.
+                $workDir   = Join-Path $env:ProgramData 'ServerPatchTool'
                 $sidSystem = [System.Security.Principal.SecurityIdentifier]'S-1-5-18'
                 $sidAdmins = [System.Security.Principal.SecurityIdentifier]'S-1-5-32-544'
-                $acl = Get-Acl -Path $workDir
-                $acl.SetAccessRuleProtection($true, $false)
-                foreach ($rule in @($acl.Access)) { $acl.RemoveAccessRule($rule) | Out-Null }
-                foreach ($sid in @($sidSystem, $sidAdmins)) {
-                    $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
-                        $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+                $sidSelf   = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
+
+                $setRules = {
+                    param($Acl)
+                    $Acl.SetAccessRuleProtection($true, $false)
+                    foreach ($rule in @($Acl.Access)) { $Acl.RemoveAccessRule($rule) | Out-Null }
+                    foreach ($sid in @($sidSystem, $sidAdmins)) {
+                        $Acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule(
+                            $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow')))
+                    }
                 }
-                try { $acl.SetOwner($sidAdmins) } catch { }
-                Set-Acl -Path $workDir -AclObject $acl
+                # Attributes of the entry itself, never of what a link points to.
+                $getAttributes = {
+                    try { [System.IO.File]::GetAttributes($workDir) } catch { $null }
+                }
+                $isPlainFolder = {
+                    $a = & $getAttributes
+                    $null -ne $a -and ($a -band [System.IO.FileAttributes]::Directory) -and
+                        -not ($a -band [System.IO.FileAttributes]::ReparsePoint)
+                }
+                $refuse = {
+                    param([string]$Why)
+                    @{
+                        Success = $false
+                        Error   = "Refused to work in '$workDir' on ${env:COMPUTERNAME}: $Why. Someone may have planted it to run code as SYSTEM. Find out who created it, then remove it (rmdir removes a link without touching its target); the next run creates a proper one."
+                        Message = "Unsafe working folder"
+                    } | ConvertTo-Json -Depth 3
+                }
+
+                if ($null -eq (& $getAttributes)) {
+                    # Created with its permissions already on: a folder that is
+                    # restricted a moment later can be tampered with in between.
+                    $fresh = New-Object System.Security.AccessControl.DirectorySecurity
+                    & $setRules $fresh
+                    [System.IO.Directory]::CreateDirectory($workDir, $fresh) | Out-Null
+                }
+                if (-not (& $isPlainFolder)) { return (& $refuse 'it is a link or not a folder') }
+
+                $acl   = Get-Acl -LiteralPath $workDir -ErrorAction Stop
+                $owner = $acl.GetOwner([System.Security.Principal.SecurityIdentifier])
+                if ($owner -notin @($sidSystem, $sidAdmins, $sidSelf)) {
+                    return (& $refuse "it belongs to $owner, not to the administrators")
+                }
+
+                # Re-assert the ACL on every run, in case it was loosened since.
+                & $setRules $acl
+                $acl.SetOwner($sidAdmins)
+                Set-Acl -LiteralPath $workDir -AclObject $acl -ErrorAction Stop
+                # Loose permissions would have let it be swapped until just now.
+                if (-not (& $isPlainFolder)) { return (& $refuse 'it was replaced with a link') }
 
                 # A run that times out deliberately leaves its script, log and
                 # result file behind for diagnosis, so something has to collect

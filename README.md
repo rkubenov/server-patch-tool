@@ -39,7 +39,9 @@ Windows Updates cannot be installed over an ordinary remote session: the update 
 
 So the tool connects to the server over WinRM, creates a temporary scheduled task running as `SYSTEM`, and lets that do the work. Results are written to a JSON file which is read back, after which the task and its temporary files are removed — except when the time limit expired (see below).
 
-The working directory is `%ProgramData%\ServerPatchTool`, permitted to `SYSTEM` and `Administrators` only. This matters: in a world-writable directory such as `%SystemRoot%\Temp`, an unprivileged local user could swap the script between the moment it is written and the moment `SYSTEM` executes it — a straightforward path to code execution as `SYSTEM`. The ACL is re-asserted on every run, in case the directory was pre-created with looser permissions.
+The working directory is `%ProgramData%\ServerPatchTool`, permitted to `SYSTEM` and `Administrators` only. This matters: in a world-writable directory such as `%SystemRoot%\Temp`, an unprivileged local user could swap the script between the moment it is written and the moment `SYSTEM` executes it — a straightforward path to code execution as `SYSTEM`. The ACL is re-asserted on every run, in case it was loosened since.
+
+Any user may create folders in `%ProgramData%`, so the directory could also be planted before the tool ever ran there. The tool therefore refuses to work on that server, and writes nothing, if `ServerPatchTool` is a junction or another kind of link, or if it belongs to anyone but `SYSTEM`, `Administrators` or the account the tool connects with. The row shows `Error` with the reason. Find out who created the folder, then remove it — `rmdir` removes a link without touching what it points to — and the next run creates a proper one.
 
 Every run gets its own GUID in the task and file names, so two operations against the same server cannot read or delete each other's results.
 
@@ -207,7 +209,7 @@ Parses the main file, loads the XAML markup (the main window, and the patch-wind
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File _tests.ps1
 ```
 
-Behavioural tests — 550 checks, no live server and no window required. The tool is a single file that builds a window as it loads, so it cannot simply be dot-sourced; instead each unit under test is located in the real file with the PowerShell parser and evaluated on its own against stubs. That way the shipped code is exercised rather than a copy of it, and a test fails loudly if the code it targets is renamed or moved.
+Behavioural tests — 563 checks, no live server and no window required. The tool is a single file that builds a window as it loads, so it cannot simply be dot-sourced; instead each unit under test is located in the real file with the PowerShell parser and evaluated on its own against stubs. That way the shipped code is exercised rather than a copy of it, and a test fails loudly if the code it targets is renamed or moved.
 
 Covered: the job completion timer, install reporting, credential selection, removal and password changes, the stale-password guard and the credential test, held-back updates and the install pre-flight, the post-reboot monitor and how it is launched, the sequential queues, deferred re-checks, both time limits, and the patch window (plan validation and its three modes, who is rebooted and in what order, the phases and the reboot time, the scan-before-next hand-over, the morning report, saving and restoring the plan — mode included, and older files without one — Stop disarming it, and a reboot time that was slept through), what a scan may conclude after a failed or unfinished install, and the email notifications (settings validation and storage, which events are sent, the message an operator gets, when a run counts as finished, and a refused send staying a warning).
 
@@ -240,7 +242,7 @@ Anything a callback needs to do therefore belongs in a named function. Function 
 - `Get-StatusColor` is dead code: defined, never called.
 - **Several paths have not come up in practice yet.** Each is covered by the tests, and none has been exercised against a live server:
   - importing from Active Directory;
-  - the deferred re-checks that follow an install time-out, including the question to the server about an install that is still running, and a connection that drops in the middle of one;
+  - the deferred re-checks that follow an install time-out, including the question to the server about an install that is still running, and a connection that drops in the middle of one; the refusal of a planted working folder, on real junctions;
   - the stale-password guard actually halting a run, including how well `Test-AuthFailure` recognises the wording the domain controllers really use - a formulation it does not match simply means the guard stays quiet;
   - holding a KB back, end to end, as far as the server skipping it;
   - the patch window, end to end: the timed start, the scan-before-next hand-over, and restoring a saved plan — including the rescan a restored scan plan performs. The dialog itself has been driven by a script (reordering, unticking, a bad time refused) and the prompts have been read from screenshots, but neither through a real window. The prompts' default buttons are not covered by the tests;

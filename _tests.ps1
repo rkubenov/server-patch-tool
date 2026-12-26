@@ -1980,19 +1980,27 @@ Check "an install does not ask"                ($out.Error -match 'went on to do
 # Past the question, the remote block registers a task and watches it. Everything
 # that touches the system is faked; the files go to a directory of our own.
 $script:RemoteDir = Join-Path $env:TEMP ("spt-remote-" + [guid]::NewGuid().ToString('N'))
-New-Item -ItemType Directory -Path $script:RemoteDir -Force | Out-Null
+$script:RemoteWork = Join-Path $script:RemoteDir 'ServerPatchTool'
+$script:DirOwner   = 'S-1-5-32-544'
+$script:OnSetAcl   = { }
+# Made beforehand: the one the tool makes is closed to a test without elevation.
+New-Item -ItemType Directory -Path $script:RemoteWork -Force | Out-Null
 function Invoke-RemoteWatch {
     param([string]$Operation, [scriptblock]$WhileWaiting)
-    $script:Unregistered = @(); $script:WhileWaiting = $WhileWaiting
+    $script:Unregistered = @(); $script:Registered = 0; $script:WhileWaiting = $WhileWaiting
     Get-ChildItem -LiteralPath $script:RemoteDir -Recurse -File | Remove-Item -Force
     function New-PSSession { 'session' }
     function Remove-PSSession { }
     function Invoke-Command { param($Session, $ArgumentList, $ScriptBlock, $ErrorAction) & $ScriptBlock @ArgumentList }
-    function Get-Acl { New-Object System.Security.AccessControl.DirectorySecurity }
-    function Set-Acl { }
+    function Get-Acl {
+        $acl = New-Object System.Security.AccessControl.DirectorySecurity
+        $acl.SetOwner([System.Security.Principal.SecurityIdentifier]$script:DirOwner)
+        $acl
+    }
+    function Set-Acl { & $script:OnSetAcl }
     function New-ScheduledTaskAction { }
     function New-ScheduledTaskPrincipal { }
-    function Register-ScheduledTask { }
+    function Register-ScheduledTask { $script:Registered++ }
     function Start-ScheduledTask { }
     function Get-ScheduledTask { }
     function Unregister-ScheduledTask { param($TaskName) $script:Unregistered += $TaskName }
@@ -2043,7 +2051,80 @@ $out = Invoke-NoContact -Connect { 'session' } -Run { throw (New-Object System.M
 Check "an error from the server is an answer"  ($out.Error -match 'folder is denied' -and -not $out.Unconfirmed)
 $out = Invoke-NoContact -Connect { 'session' } -Run { }
 Check "silence after the hand-over is not"     ($out.Unconfirmed)
+
+# Real junctions: the point is what Windows does with them. rmdir takes the link
+# away and leaves its target alone.
+$bait = Join-Path $script:RemoteDir 'bait'
+New-Item -ItemType Directory -Path $bait -Force | Out-Null
+function Set-Trap { & cmd.exe /c rmdir $script:RemoteWork; & cmd.exe /c mklink /J $script:RemoteWork $bait | Out-Null }
+function Test-Refused {
+    param($Out)
+    (-not $Out.Success -and $Out.Message -eq 'Unsafe working folder' -and -not $Out.Unconfirmed -and
+        $script:Registered -eq 0 -and (Get-RemoteFiles).Count -eq 0)
+}
+
+Case "a junction planted as the working folder is refused"
+Set-Trap
+$out = Invoke-RemoteWatch -Operation 'Install' -WhileWaiting $finish
+Check "nothing is written or run through it"   (Test-Refused $out)
+Check "the error names the folder and why"     ($out.Error -match "ServerPatchTool' on ${env:COMPUTERNAME}: it is a link")
+$keep = Join-Path $bait 'old.txt'
+function Get-ChildItem { param($LiteralPath, [switch]$Recurse, [switch]$File, $Filter) if ($LiteralPath -eq $script:RemoteWork) { $script:Swept = $true }; @() }
+$script:Swept = $false
+Set-Content -LiteralPath $keep -Value 'x'
+$out = Invoke-RemoteWatch -Operation 'Scan' -WhileWaiting $finish
+Remove-Item function:Get-ChildItem
+Check "nor is anything behind it cleaned up"   (-not $script:Swept -and (Test-Path -LiteralPath $keep))
+Remove-Item -LiteralPath $keep
+
+Case "so is a junction that leads nowhere"
+Remove-Item -LiteralPath $bait -Force
+$out = Invoke-RemoteWatch -Operation 'Scan' -WhileWaiting $finish
+Check "it is not taken for a missing folder"   (Test-Refused $out)
+Check "and its target is not created"          (-not (Test-Path -LiteralPath $bait))
+New-Item -ItemType Directory -Path $bait -Force | Out-Null
+
+Case "so is a folder that belongs to an ordinary user"
+& cmd.exe /c rmdir $script:RemoteWork
+New-Item -ItemType Directory -Path $script:RemoteWork -Force | Out-Null
+$script:DirOwner = 'S-1-5-21-1-2-3-1001'
+$out = Invoke-RemoteWatch -Operation 'Install' -WhileWaiting $finish
+Check "nothing is written or run in it"        (Test-Refused $out)
+Check "the error names the owner"              ($out.Error -match 'S-1-5-21-1-2-3-1001')
+
+Case "so is one swapped before its permissions were tightened"
+$script:DirOwner = 'S-1-5-32-544'
+$script:OnSetAcl = { Set-Trap }
+$out = Invoke-RemoteWatch -Operation 'Install' -WhileWaiting $finish
+Check "nothing is written or run through it"   (Test-Refused $out)
+$script:OnSetAcl = { }
+
+Case "permissions that cannot be set stop the run"
+& cmd.exe /c rmdir $script:RemoteWork
+New-Item -ItemType Directory -Path $script:RemoteWork -Force | Out-Null
+$script:OnSetAcl = { throw 'denied' }
+$out = Invoke-RemoteWatch -Operation 'Scan' -WhileWaiting $finish
+Check "no task is registered"                  (-not $out.Success -and $script:Registered -eq 0)
+
+Case "a folder of the connecting administrator is accepted"
+$script:OnSetAcl = { }
+$script:DirOwner = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$out = Invoke-RemoteWatch -Operation 'Scan' -WhileWaiting $finish
+Check "the run goes through"                   ($out.Success -and $script:Registered -eq 1)
+
+Case "a missing folder is created closed to ordinary users"
+& cmd.exe /c rmdir $script:RemoteWork
+# Stops right after the creation, which is what is looked at.
+$script:OnSetAcl = { throw 'enough' }
+Invoke-RemoteWatch -Operation 'Scan' -WhileWaiting $finish | Out-Null
+$made  = Get-Acl -LiteralPath $script:RemoteWork
+$rules = @($made.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier]))
+Check "nothing is inherited from ProgramData"  ($made.AreAccessRulesProtected)
+Check "only SYSTEM and Administrators get in"  ((($rules.IdentityReference.Value | Sort-Object) -join ',') -eq 'S-1-5-18,S-1-5-32-544')
+# Closed to this test as well, but the owner may open it again.
+& icacls.exe $script:RemoteWork /reset | Out-Null
 Remove-Item -LiteralPath $script:RemoteDir -Recurse -Force -ErrorAction SilentlyContinue
+Check "the test leaves nothing behind"         (-not (Test-Path -LiteralPath $script:RemoteDir))
 
 # -- The queue draining is what ends the window -------------------------------
 Invoke-Expression (Get-FunctionText -Name 'Step-RebootQueue')
