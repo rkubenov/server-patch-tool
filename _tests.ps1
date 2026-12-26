@@ -978,7 +978,10 @@ Section "Sequential queue tail"
 # which fail again the moment the tail is inlined back into a callback.
 # =============================================================================
 Invoke-Expression (Get-FunctionText -Name 'Step-SequentialInstallQueue')
+Invoke-Expression (Get-FunctionText -Name 'Test-ServerListed')
 Invoke-Expression (Get-FunctionText -Name 'Step-RebootQueue')
+$progressStub = ${function:Step-Progress}
+function Step-Progress { $script:Steps++ }
 Invoke-Expression (Get-FunctionText -Name 'Get-PatchWindowRebootList')
 Invoke-Expression (Get-AssignmentText -VariablePath '$script:PatchWindowBusy')
 $script:PatchWindow = $null
@@ -1002,6 +1005,20 @@ Check "the next server was started"            ($script:Started -contains 'srv-2
 Check "only one server was started"            ($script:Started.Count -eq 1)
 Check "the rest stays queued"                  ($script:SequentialQueue.Count -eq 1)
 Check "the run is still marked as running"     ($script:SequentialRunning)
+
+Case "servers taken off the list while queued for an install"
+$script:Started = @(); $script:Logged = @(); $script:Steps = 0
+$script:SequentialQueue.Clear()
+foreach ($n in 'srv-gone', 'srv-3', 'srv-2') { $script:SequentialQueue.Enqueue($n) }
+Step-SequentialInstallQueue
+Check "nothing is installed on a removed one"  (($script:Started -join ',') -eq 'srv-3')
+Check "the rest stays queued"                  ($script:SequentialQueue.Count -eq 1)
+Check "the log names it"                       ((Get-LoggedLike '*srv-gone - no longer in the server list*').Count -eq 1)
+Check "it still counts in the progress"        ($script:Steps -eq 1)
+$script:Started = @(); $script:SequentialQueue.Clear()
+$script:SequentialQueue.Enqueue('srv-gone')
+Step-SequentialInstallQueue
+Check "a removed last one ends the run"        ($script:Started.Count -eq 0 -and -not $script:SequentialRunning)
 
 Case "the last install in the queue has finished"
 $script:Started = @(); $script:Logged = @()
@@ -1039,12 +1056,13 @@ Check "the queue is not abandoned"             ($script:Started -contains 'srv-3
 Check "the log says why it moved on"           ((Get-LoggedLike '*previous failed*').Count -eq 1)
 
 Case "servers that changed while they were queued are passed over"
-$script:Started = @(); $script:Logged = @()
+$script:Started = @(); $script:Logged = @(); $script:Steps = 0
 $script:RebootQueueRunning = $true
 $script:RebootQueue.Clear()
 foreach ($n in 'srv-gone', 'srv-busy', 'srv-done', 'srv-3', 'srv-2') { $script:RebootQueue.Enqueue($n) }
 Step-RebootQueue
 Check "only the next one that may go down does" (($script:Started -join ',') -eq 'srv-3')
+Check "the skipped ones count in the progress" ($script:Steps -eq 3)
 Check "the rest stays queued"                  ($script:RebootQueue.Count -eq 1)
 Check "a removed server is named in the log"   ((Get-LoggedLike '*srv-gone - no longer in the server list*').Count -eq 1)
 Check "so is a busy one"                       ((Get-LoggedLike '*srv-busy - still busy*').Count -eq 1)
@@ -1073,6 +1091,7 @@ $script:RebootQueue.Clear()
 $callback = { param($result) Step-RebootQueue }.GetNewClosure()
 & $callback 'ignored'
 Check "the flag was cleared from inside a closure" (-not $script:RebootQueueRunning)
+Set-Item function:Step-Progress $progressStub
 
 
 # =============================================================================
@@ -1172,6 +1191,12 @@ Step-PendingRechecks
 Check "the server was scanned"                 ($script:Rescans -contains 'srv-slow')
 Check "an attempt was spent"                   ((Get-Recheck).Remaining -eq ($before - 1))
 Check "the next attempt is scheduled"          ((Get-Recheck).DueAt -gt (Get-Date))
+
+Case "a server being checked before an install is busy too"
+Set-Row 'Checking...'
+Set-Due
+Step-PendingRechecks
+Check "no scan was piled on top"               ($script:Rescans.Count -eq 0)
 
 Case "a server that is busy does not burn an attempt"
 Set-Row 'Scanning...'
@@ -1445,6 +1470,7 @@ function Step-SequentialInstallQueue { $script:Handed++ }
 function Start-InstallJob { param([string]$ServerName, [bool]$Sequential) $script:Started += $ServerName }
 function Reset-Preflight {
     $script:Props = @{}; $script:Started = @(); $script:Steps = 0; $script:Handed = 0; $script:Logged = @()
+    $script:ServerData = @('srv-full', 'srv-ok', 'srv-pending' | ForEach-Object { [PSCustomObject]@{ ServerName = $_ } })
 }
 
 Case "a blocked server is reported and the sequential queue moves on"
@@ -1473,6 +1499,13 @@ Check "it reports that it started"             ($ok -eq $true)
 Check "the install was started"                ($script:Started -contains 'srv-ok')
 Check "the queue was not handed on"            ($script:Handed -eq 0)
 Check "progress was not counted twice"         ($script:Steps -eq 0)
+
+Case "a server taken off the list during the check is left alone"
+Reset-Preflight
+$ok = Complete-InstallPreflight -ServerName 'srv-gone' -Sequential $true -Result (New-Facts)
+Check "no install was started"                 (-not $ok -and $script:Started.Count -eq 0)
+Check "the log says why"                       ((Get-LoggedLike '*srv-gone*no longer in the server list*').Count -eq 1)
+Check "the run goes on"                        ($script:Steps -eq 1 -and $script:Handed -eq 1)
 
 Case "a warning is logged even when the install goes ahead"
 Reset-Preflight
@@ -2408,6 +2441,24 @@ Check "Reboot All takes neither install"       (((Split-RebootCandidates -Server
 Check "and nothing is re-checked after Stop"   ($script:PendingRechecks.Count -eq 0)
 Set-Item function:Update-ServerEntry $rowUpdateStub
 
+Case "Stop during the check before an install"
+function Update-ServerEntry {
+    param([string]$ServerName, [hashtable]$Properties)
+    $row = $script:ServerData | Where-Object { $_.ServerName -eq $ServerName }
+    foreach ($k in $Properties.Keys) { $row.$k = $Properties[$k] }
+}
+Reset-Pw
+Set-PwGrid @(
+    @('SRV-A', 'Checking...', 'Yes'),
+    @('SRV-B', 'Checking...', 'Yes'))
+$script:ActiveJobs.Clear()
+$script:PendingRechecks.Clear()
+Add-PendingRecheck -ServerName 'SRV-B'
+Stop-AllOperations -Reason 'Stopped by user'
+Check "the row does not stay busy"             ($script:ServerData[0].Status -eq 'Cancelled')
+Check "an earlier unfinished install is kept"  ($script:ServerData[1].Status -eq 'Still installing')
+Set-Item function:Update-ServerEntry $rowUpdateStub
+
 Case "Stop knows which servers were never reached"
 Reset-Pw
 Set-PwGrid @(
@@ -2433,13 +2484,120 @@ Case "closing the tool does not declare it over either"
 Invoke-Expression (Get-FunctionText -Name 'Load-ServerList')
 Invoke-Expression (Get-FunctionText -Name 'New-ServerEntry')
 $script:DataFile = Join-Path $pwDir 'servers.json'
-Set-Content -LiteralPath $script:DataFile -Encoding UTF8 -Value '[{"Name":"SRV-A","Status":"Installing...","RebootRequired":"Yes"},{"Name":"SRV-B","Status":"Scanning...","RebootRequired":"Yes"}]'
+Set-Content -LiteralPath $script:DataFile -Encoding UTF8 -Value '[{"Name":"SRV-A","Status":"Installing...","RebootRequired":"Yes"},{"Name":"SRV-B","Status":"Scanning...","RebootRequired":"Yes"},{"Name":"SRV-C","Status":"Checking...","RebootRequired":"Yes"}]'
 $script:ServerData = [System.Collections.ObjectModel.ObservableCollection[PSObject]]::new()
 Load-ServerList
 Check "the install comes back as unfinished"   ($script:ServerData[0].Status -eq 'Still installing')
 Check "a scan comes back as interrupted"       ($script:ServerData[1].Status -eq 'Interrupted')
+Check "so does a check before an install"      ($script:ServerData[2].Status -eq 'Interrupted')
 
 Remove-Item -LiteralPath $pwDir -Recurse -Force -ErrorAction SilentlyContinue
+
+
+# =============================================================================
+Section "The payloads, run against a stand-in update agent"
+# The code that runs on the servers, executed here with the update agent's COM
+# objects replaced. What it writes is the only account anyone gets of a run.
+# =============================================================================
+$payloadDir = Join-Path $env:TEMP ("spt-payload-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $payloadDir -Force | Out-Null
+
+# Updates are 'title' = @(HRESULT of the download, HRESULT of the install), 0 = fine.
+function Invoke-Payload {
+    param([string]$Name, [System.Collections.IDictionary]$Updates, [int]$MoveFailures = 0)
+    $script:Moves = @(); $script:MoveFailures = $MoveFailures
+    $ResultPath = Join-Path $payloadDir 'r.result.json'
+    $LogPath    = Join-Path $payloadDir 'r.log'
+    Get-ChildItem -LiteralPath $payloadDir -File | Remove-Item -Force
+
+    $script:FakeUpdates = @($Updates.Keys | ForEach-Object {
+        [PSCustomObject]@{ Title = $_; KBArticleIDs = @('1'); EulaAccepted = $true; MsrcSeverity = ''
+                           MaxDownloadSize = 1MB; IsDownloaded = $false; Codes = $Updates[$_] }
+    })
+    function New-Coll {
+        $c = [PSCustomObject]@{ List = [System.Collections.ArrayList]::new() }
+        $c | Add-Member ScriptProperty Count { $this.List.Count }
+        $c | Add-Member ScriptMethod Add  { param($u) $this.List.Add($u) }
+        $c | Add-Member ScriptMethod Item { param($i) $this.List[$i] } -PassThru
+    }
+    function New-Outcome {
+        param($List, [int]$Which)
+        $o = [PSCustomObject]@{ ResultCode = 3; RebootRequired = $false; List = $List; Which = $Which }
+        $o | Add-Member ScriptMethod GetUpdateResult {
+            param($i)
+            $code = $this.List[$i].Codes[$this.Which]
+            [PSCustomObject]@{ HResult = $code; ResultCode = $(if ($code) { 4 } else { 2 }) }
+        } -PassThru
+    }
+    function New-Object {
+        param([Parameter(Position = 0)]$TypeName, $ComObject)
+        switch ($ComObject) {
+            'Microsoft.Update.UpdateColl' { return , (New-Coll) }
+            'Microsoft.Update.SystemInfo' { return [PSCustomObject]@{ RebootRequired = $false } }
+            'Microsoft.Update.Session' {
+                $s = [PSCustomObject]@{ }
+                $s | Add-Member ScriptMethod CreateUpdateSearcher {
+                    [PSCustomObject]@{ } | Add-Member ScriptMethod Search { [PSCustomObject]@{ Updates = $script:FakeUpdates } } -PassThru
+                }
+                $s | Add-Member ScriptMethod CreateUpdateDownloader {
+                    [PSCustomObject]@{ Updates = $null } | Add-Member ScriptMethod Download {
+                        foreach ($u in $this.Updates.List) { $u.IsDownloaded = (-not $u.Codes[0]) }
+                        New-Outcome $this.Updates.List 0
+                    } -PassThru
+                }
+                $s | Add-Member ScriptMethod CreateUpdateInstaller {
+                    [PSCustomObject]@{ Updates = $null } | Add-Member ScriptMethod Install { New-Outcome $this.Updates.List 1 } -PassThru
+                }
+                return $s
+            }
+            default { return (Microsoft.PowerShell.Utility\New-Object -TypeName $TypeName) }
+        }
+    }
+    function Start-Sleep { }
+    function Move-Item {
+        [CmdletBinding()] param($LiteralPath, $Destination, [switch]$Force)
+        # What a reader would have found under the real name just before.
+        $script:Moves += [PSCustomObject]@{ Early = (Test-Path -LiteralPath $Destination)
+                                            Whole = [bool](Get-Content -LiteralPath $LiteralPath -Raw | ConvertFrom-Json) }
+        if ($script:Moves.Count -le $script:MoveFailures) { throw 'the file is in use' }
+        Microsoft.PowerShell.Management\Move-Item -LiteralPath $LiteralPath -Destination $Destination -Force
+    }
+    $code = & ([ScriptBlock]::Create((Get-AssignmentText -VariablePath "`$script:$Name") + "`n`$script:$Name"))
+    & ([ScriptBlock]::Create($code)) | Out-Null
+    if (Test-Path -LiteralPath $ResultPath) { Get-Content -LiteralPath $ResultPath -Raw | ConvertFrom-Json }
+}
+$noSpace = [int]0x80070070
+$handler = [int]0x8024200B
+
+Case "one update of four does not download"
+$r = Invoke-Payload 'InstallPayload' ([ordered]@{ A = @(0,0); B = @($noSpace,0); C = @(0,0); D = @(0,0) })
+Check "the other three are installed"          ($r.Success -and $r.InstalledCount -eq 3)
+Check "it counts as failed"                    ($r.FailedCount -eq 1)
+Check "it is named, with the cause"            ($r.FailedTitles[0] -eq 'B (not downloaded - 0x80070070 - not enough disk space)')
+Check "the message counts all four"            ($r.Message -eq 'Installed 3 of 4 update(s), 1 failed')
+
+Case "one does not download and another does not install"
+$r = Invoke-Payload 'InstallPayload' ([ordered]@{ A = @(0,$handler); B = @($noSpace,0); C = @(0,0) })
+Check "both are counted"                       ($r.InstalledCount -eq 1 -and $r.FailedCount -eq 2)
+Check "each with its own reason"               (($r.FailedTitles -join '|') -match 'B \(not downloaded.*\|A \(0x8024200B - the update handler')
+
+Case "nothing downloads at all"
+$r = Invoke-Payload 'InstallPayload' ([ordered]@{ A = @($noSpace,0); B = @($handler,0) })
+Check "the install is an error"                (-not $r.Success)
+Check "that names both"                        ($r.Error -match 'None of the 2.*A \(not downloaded.*B \(not downloaded')
+
+Case "everything goes well"
+$r = Invoke-Payload 'InstallPayload' ([ordered]@{ A = @(0,0); B = @(0,0) })
+Check "nothing is reported as failed"          ($r.Success -and $r.FailedCount -eq 0 -and $r.Message -eq 'Installed 2 update(s)')
+
+foreach ($p in 'InstallPayload', 'ScanPayload') {
+    Case "the result of $p appears only when it is complete"
+    $r = Invoke-Payload $p ([ordered]@{ A = @(0,0) }) -MoveFailures 2
+    Check "it is written under another name first" ($script:Moves.Count -gt 0 -and -not $script:Moves[0].Early -and $script:Moves[0].Whole)
+    Check "a file held for a moment is retried"    ($r.Success -and $script:Moves.Count -eq 3)
+    Check "nothing is left over"                   (@(Get-ChildItem -LiteralPath $payloadDir -Filter *.tmp).Count -eq 0)
+}
+Remove-Item -LiteralPath $payloadDir -Recurse -Force -ErrorAction SilentlyContinue
 
 
 # =============================================================================

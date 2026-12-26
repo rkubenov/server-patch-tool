@@ -686,6 +686,7 @@ function Load-ServerList {
                             $entry.Details = "Tool was closed during the install, which may still be running on the server. Rescan to get the current state."
                             $entry.Status  = "Still installing"
                         } elseif ($entry.Status -like "Scanning*" -or
+                            $entry.Status -like "Checking*" -or
                             $entry.Status -like "Rebooting*") {
                             $entry.Details = "Tool was closed during '$($entry.Status)'. Rescan to get the current state."
                             $entry.Status  = "Interrupted"
@@ -1437,7 +1438,19 @@ try {
         Error          = $_.Exception.Message
     }
 }
-$result | ConvertTo-Json -Depth 5 | Set-Content -Path $ResultPath -Encoding UTF8 -Force
+# Whoever waits for this file reads it the moment it exists, so it may only
+# appear under its real name once it is complete. Retried, because a virus
+# scanner may hold a new file for a moment and the result exists nowhere else.
+$result | ConvertTo-Json -Depth 5 | Set-Content -Path "$ResultPath.tmp" -Encoding UTF8 -Force
+for ($try = 1; $try -le 10; $try++) {
+    try {
+        Move-Item -LiteralPath "$ResultPath.tmp" -Destination $ResultPath -Force -ErrorAction Stop
+        break
+    } catch {
+        Log "Result file not in place yet: $($_.Exception.Message)"
+        Start-Sleep -Seconds 1
+    }
+}
 Log "Done"
 '@
 
@@ -1499,7 +1512,20 @@ try {
             }
         }
 
+        # ResultCode only ever says "Failed". The HRESULT next to it is what
+        # says why, and the update agent already has it - without it the
+        # operator is sent to the CBS log for something that was known here.
+        $hints = @{
+            '0x80070070' = 'not enough disk space'
+            '0x80070005' = 'access denied'
+            '0x80240016' = 'another install is in progress, or a reboot is pending'
+            '0x800F081F' = 'component store source files are missing'
+            '0x800F0922' = 'installer failed - often space on the system partition'
+            '0x8024200B' = 'the update handler failed to install the update'
+        }
+
         # Download
+        $notDownloaded = @()
         $toDownload = New-Object -ComObject Microsoft.Update.UpdateColl
         foreach ($u in $pending) {
             if (-not $u.IsDownloaded) { $toDownload.Add($u) | Out-Null }
@@ -1510,6 +1536,23 @@ try {
             $dl.Updates = $toDownload
             $dlResult = $dl.Download()
             Log "Download finished. ResultCode=$($dlResult.ResultCode)"
+
+            # An update that did not download is never handed to the installer,
+            # so nothing further down would mention it.
+            for ($i = 0; $i -lt $toDownload.Count; $i++) {
+                $u = $toDownload.Item($i)
+                if ($u.IsDownloaded) { continue }
+                $code = 0
+                try { $code = $dlResult.GetUpdateResult($i).HResult } catch { }
+                $why = "not downloaded"
+                if ($code) {
+                    $hex  = '0x{0:X8}' -f $code
+                    $why += " - $hex"
+                    if ($hints.ContainsKey($hex)) { $why += " - $($hints[$hex])" }
+                }
+                $notDownloaded += "$($u.Title) ($why)"
+                Log "  NOT DOWNLOADED: $($u.Title) ($why)"
+            }
         } else {
             Log "All updates already downloaded"
         }
@@ -1527,7 +1570,7 @@ try {
                 InstalledCount = 0
                 FailedCount    = 0
                 RebootRequired = $false
-                Error          = "Download completed but no updates were ready to install"
+                Error          = "None of the $($pending.Count) update(s) could be downloaded: $($notDownloaded -join '; ')"
                 Message        = "Download may have failed"
             }
         } else {
@@ -1540,20 +1583,8 @@ try {
             # Per-update outcomes are kept, not just counted: the caller shows
             # which KBs failed, and "how many succeeded" alone cannot tell an
             # operator whether a server still needs attention.
-            # ResultCode only ever says "Failed". The HRESULT next to it is what
-            # says why, and the update agent already has it - without it the
-            # operator is sent to the CBS log for something that was known here.
-            $hints = @{
-                '0x80070070' = 'not enough disk space'
-                '0x80070005' = 'access denied'
-                '0x80240016' = 'another install is in progress, or a reboot is pending'
-                '0x800F081F' = 'component store source files are missing'
-                '0x800F0922' = 'installer failed - often space on the system partition'
-                '0x8024200B' = 'the update handler failed to install the update'
-            }
-
-            $ok = 0; $fail = 0
-            $okList = @(); $failList = @()
+            $ok = 0; $fail = $notDownloaded.Count
+            $okList = @(); $failList = @($notDownloaded)
             for ($i = 0; $i -lt $toInstall.Count; $i++) {
                 $ur    = $installResult.GetUpdateResult($i)
                 $rc    = $ur.ResultCode
@@ -1580,7 +1611,7 @@ try {
 
             $sysInfo = New-Object -ComObject Microsoft.Update.SystemInfo
             if ($fail -gt 0) {
-                $msg = "Installed $ok of $($toInstall.Count) update(s), $fail failed"
+                $msg = "Installed $ok of $($pending.Count) update(s), $fail failed"
                 $err = "$fail update(s) failed to install"
             } else {
                 $msg = "Installed $ok update(s)"
@@ -1613,7 +1644,19 @@ try {
     }
 }
 Log "Writing result JSON"
-$result | ConvertTo-Json -Depth 5 | Set-Content -Path $ResultPath -Encoding UTF8 -Force
+# Whoever waits for this file reads it the moment it exists, so it may only
+# appear under its real name once it is complete. Retried, because a virus
+# scanner may hold a new file for a moment and the result exists nowhere else.
+$result | ConvertTo-Json -Depth 5 | Set-Content -Path "$ResultPath.tmp" -Encoding UTF8 -Force
+for ($try = 1; $try -le 10; $try++) {
+    try {
+        Move-Item -LiteralPath "$ResultPath.tmp" -Destination $ResultPath -Force -ErrorAction Stop
+        break
+    } catch {
+        Log "Result file not in place yet: $($_.Exception.Message)"
+        Start-Sleep -Seconds 1
+    }
+}
 Log "Done"
 '@
 
@@ -1817,7 +1860,7 @@ $script:RunAsSystemScript = {
                     $abandoned = ($Op -eq 'Install' -and $started -and -not $ended)
                     if (-not $timedOut -and -not $abandoned) {
                         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-                        Remove-Item -Path $scriptPath, $resultPath, $logPath -Force -ErrorAction SilentlyContinue
+                        Remove-Item -Path $scriptPath, $resultPath, "$resultPath.tmp", $logPath -Force -ErrorAction SilentlyContinue
                     }
                 }
             }
@@ -2229,7 +2272,7 @@ function Step-PendingRechecks {
         # Busy with something right now, including the previous re-check. Come
         # back shortly rather than spending an attempt on a server that cannot
         # answer yet.
-        if ($entry.Status -in @("Scanning...", "Installing...", "Rebooting...")) {
+        if ($entry.Status -in @("Scanning...", "Checking...", "Installing...", "Rebooting...")) {
             $p.DueAt = $now.AddMinutes(1)
             continue
         }
@@ -2602,6 +2645,19 @@ function Stop-AllOperations {
                     }
                 }
             }
+            "Checking*" {
+                if ($s.ServerName -in $unconfirmed) {
+                    Update-ServerEntry -ServerName $s.ServerName -Properties @{
+                        Status  = "Still installing"
+                        Details = "Stopped before a new install began. The previous one may still be running on the server - rescan to see the result."
+                    }
+                } else {
+                    Update-ServerEntry -ServerName $s.ServerName -Properties @{
+                        Status  = "Cancelled"
+                        Details = "Stopped during the check before the install. Nothing was installed."
+                    }
+                }
+            }
             "Installing*" {
                 # Not "Cancelled": Stop does not reach the server, and a server
                 # that reads as free is one Reboot All will take down.
@@ -2828,11 +2884,25 @@ function Start-InstallPreflight {
     }.GetNewClosure()
 }
 
+function Test-ServerListed {
+    param([string]$ServerName)
+    return [bool]($script:ServerData | Where-Object { $_.ServerName -eq $ServerName } | Select-Object -First 1)
+}
+
 # Named, not folded into the callback above, for the usual reason: it reads and
 # writes $script: state and hands the sequential queue on, and neither survives
 # being done inside a closure.
 function Complete-InstallPreflight {
     param([string]$ServerName, [bool]$Sequential, $Result)
+
+    # Taken off the list while it was being checked: that is the last moment
+    # at which leaving it alone is still possible.
+    if (-not (Test-ServerListed -ServerName $ServerName)) {
+        Write-Log "$ServerName : install not started - no longer in the server list" "WARN"
+        Step-Progress
+        if ($Sequential) { Step-SequentialInstallQueue }
+        return $false
+    }
 
     $verdict = Test-InstallPreflight -Result $Result
     foreach ($warning in $verdict.Warnings) {
@@ -3106,8 +3176,16 @@ $ui.btnScanAll.Add_Click({
 # run is still in progress" until the tool was restarted. A function keeps the
 # session state it was defined in, so its writes land where they are read.
 function Step-SequentialInstallQueue {
-    if ($script:SequentialQueue.Count -gt 0) {
-        $next = $script:SequentialQueue.Dequeue()
+    # A server taken off the list while it was queued is not to be touched.
+    $next = $null
+    while (-not $next -and $script:SequentialQueue.Count -gt 0) {
+        $name = $script:SequentialQueue.Dequeue()
+        if (Test-ServerListed -ServerName $name) { $next = $name; break }
+        Write-Log "Sequential install: not installing on $name - no longer in the server list" "WARN"
+        Step-Progress
+    }
+
+    if ($next) {
         Update-StatusBar "Installing on $next... ($($script:SequentialQueue.Count) remaining in queue)"
         Invoke-InstallServerSequential -ServerName $next
     } else {
@@ -3228,6 +3306,7 @@ function Step-RebootQueue {
 
         $skipped = $pick.Skipped[0]
         Write-Log "Sequential reboot: not rebooting $name - $($skipped.Reason)" "WARN"
+        Step-Progress
         $pw = $script:PatchWindow
         if ($pw -and $pw.Phase -eq 'Rebooting') {
             $pw.Queued  = @($pw.Queued | Where-Object { $_ -ne $name })
