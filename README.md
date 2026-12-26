@@ -49,6 +49,8 @@ The install time limit is set in the toolbar ("Limit", 30–240 minutes, default
 
 `Still installing` no longer sits there until somebody scans by hand. The tool comes back to such a server every 10 minutes, up to six times, and scans as soon as the server is free to answer. Every scan first asks the server whether an install started by this tool is still running there. If it is, nothing is scanned: the row stays `Still installing` and the re-checks carry on. A check that fails to connect leaves the status alone too, because it says nothing about the install. The first successful scan replaces the status with a real one. If the server has still not answered after an hour, the tool stops trying and says plainly in the log that a manual scan is needed. Re-checks do not survive closing the window.
 
+A connection that drops during an install is treated the same way: the install does not depend on it, so the row becomes `Still installing` and is re-checked, not `Error`. **Stop**, and closing the tool mid-install, leave `Still installing` as well, but without re-checks: scan the server to see how it ended. Until then neither Reboot All nor a patch window takes it down. The task stays registered on the server in all of these cases, because that is how a scan can tell that the install is still going.
+
 ### Watching the reboot
 
 The watch limit is set in the toolbar too ("Reboot", 15–120 minutes, default 30). The tool does not ping. It connects over WinRM and compares the OS boot time against a snapshot taken before the restart — so "back online" means the machine really rebooted, not merely that the host started answering again. A server applying a cumulative update while booting can exceed 30 minutes; raise the limit for those, or the watch ends with `Offline` or `Partially Online`.
@@ -205,7 +207,7 @@ Parses the main file, loads the XAML markup (the main window, and the patch-wind
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File _tests.ps1
 ```
 
-Behavioural tests — 526 checks, no live server and no window required. The tool is a single file that builds a window as it loads, so it cannot simply be dot-sourced; instead each unit under test is located in the real file with the PowerShell parser and evaluated on its own against stubs. That way the shipped code is exercised rather than a copy of it, and a test fails loudly if the code it targets is renamed or moved.
+Behavioural tests — 550 checks, no live server and no window required. The tool is a single file that builds a window as it loads, so it cannot simply be dot-sourced; instead each unit under test is located in the real file with the PowerShell parser and evaluated on its own against stubs. That way the shipped code is exercised rather than a copy of it, and a test fails loudly if the code it targets is renamed or moved.
 
 Covered: the job completion timer, install reporting, credential selection, removal and password changes, the stale-password guard and the credential test, held-back updates and the install pre-flight, the post-reboot monitor and how it is launched, the sequential queues, deferred re-checks, both time limits, and the patch window (plan validation and its three modes, who is rebooted and in what order, the phases and the reboot time, the scan-before-next hand-over, the morning report, saving and restoring the plan — mode included, and older files without one — Stop disarming it, and a reboot time that was slept through), what a scan may conclude after a failed or unfinished install, and the email notifications (settings validation and storage, which events are sent, the message an operator gets, when a run counts as finished, and a refused send staying a warning).
 
@@ -238,7 +240,7 @@ Anything a callback needs to do therefore belongs in a named function. Function 
 - `Get-StatusColor` is dead code: defined, never called.
 - **Several paths have not come up in practice yet.** Each is covered by the tests, and none has been exercised against a live server:
   - importing from Active Directory;
-  - the deferred re-checks that follow an install time-out, including the question to the server about an install that is still running;
+  - the deferred re-checks that follow an install time-out, including the question to the server about an install that is still running, and a connection that drops in the middle of one;
   - the stale-password guard actually halting a run, including how well `Test-AuthFailure` recognises the wording the domain controllers really use - a formulation it does not match simply means the guard stays quiet;
   - holding a KB back, end to end, as far as the server skipping it;
   - the patch window, end to end: the timed start, the scan-before-next hand-over, and restoring a saved plan — including the rescan a restored scan plan performs. The dialog itself has been driven by a script (reordering, unticking, a bad time refused) and the prompts have been read from screenshots, but neither through a real window. The prompts' default buttons are not covered by the tests;

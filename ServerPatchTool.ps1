@@ -680,8 +680,12 @@ function Load-ServerList {
                         # while a job is behind it. After a restart there is
                         # none, so say the operation was interrupted rather
                         # than imply work is still in flight.
-                        if ($entry.Status -like "Scanning*" -or
-                            $entry.Status -like "Installing*" -or
+                        # An install is the exception: it runs on without the
+                        # tool, so the server is not free to be rebooted.
+                        if ($entry.Status -like "Installing*") {
+                            $entry.Details = "Tool was closed during the install, which may still be running on the server. Rescan to get the current state."
+                            $entry.Status  = "Still installing"
+                        } elseif ($entry.Status -like "Scanning*" -or
                             $entry.Status -like "Rebooting*") {
                             $entry.Details = "Tool was closed during '$($entry.Status)'. Rescan to get the current state."
                             $entry.Status  = "Interrupted"
@@ -1514,9 +1518,13 @@ $script:RunAsSystemScript = {
         [int]$TimeoutSeconds,
         [string]$Operation
     )
+    # Whether the server was lost after the work had been handed to it. A
+    # refusal or an error on the server does not count: that is an answer.
+    $lost = $false
     try {
         $session = New-PSSession -ComputerName $ServerName -Credential $Credential -ErrorAction Stop
         try {
+            $lost = $true
             $json = Invoke-Command -Session $session -ErrorAction Stop `
                 -ArgumentList $Payload, $TimeoutSeconds, $Operation -ScriptBlock {
                 param([string]$Code, [int]$Timeout, [string]$Op)
@@ -1585,6 +1593,8 @@ $script:RunAsSystemScript = {
                 Set-Content -Path $scriptPath -Value ($prelude + $Code) -Encoding UTF8 -Force
 
                 $timedOut = $false
+                $started  = $false
+                $ended    = $false
                 try {
                     $action = New-ScheduledTaskAction -Execute "powershell.exe" `
                                 -Argument "-NoProfile -ExecutionPolicy Bypass -File `"$scriptPath`""
@@ -1593,6 +1603,7 @@ $script:RunAsSystemScript = {
                     Register-ScheduledTask -TaskName $taskName -Action $action `
                                 -Principal $principal -Force | Out-Null
                     Start-ScheduledTask -TaskName $taskName
+                    $started = $true
 
                     # Poll for the result file, not for task state alone: right
                     # after Start-ScheduledTask the task can still report 'Ready',
@@ -1607,6 +1618,7 @@ $script:RunAsSystemScript = {
                         $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
                         if ($task -and $task.State -eq 'Running') { $idle = 0 } else { $idle += 2 }
                     } while ($elapsed -lt $Timeout -and $idle -lt 30)
+                    $ended = $true
 
                     $diag = ""
                     if (Test-Path -LiteralPath $logPath) {
@@ -1639,13 +1651,24 @@ $script:RunAsSystemScript = {
                     else       { $err += "No diagnostic log found - the task may have failed to start." }
                     return (@{ Success = $false; Error = $err; Message = "Task failed" } | ConvertTo-Json -Depth 3)
                 } finally {
-                    # Kept on purpose after a timeout - see the branch above.
-                    if (-not $timedOut) {
+                    # Kept on purpose after a timeout - see the branch above. And
+                    # after an interrupted watch: a dropped connection or Stop
+                    # ends this block early while the install carries on, and
+                    # the task is how a later scan finds out that it does.
+                    $abandoned = ($Op -eq 'Install' -and $started -and -not $ended)
+                    if (-not $timedOut -and -not $abandoned) {
                         Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
                         Remove-Item -Path $scriptPath, $resultPath, $logPath -Force -ErrorAction SilentlyContinue
                     }
                 }
             }
+            if (-not $json) { throw "The connection ended without a result" }
+            $lost = $false
+        } catch [System.Management.Automation.Remoting.PSRemotingTransportException] {
+            throw
+        } catch [System.Management.Automation.RemoteException] {
+            $lost = $false
+            throw
         } finally {
             Remove-PSSession $session -ErrorAction SilentlyContinue
         }
@@ -1653,6 +1676,7 @@ $script:RunAsSystemScript = {
     } catch {
         return [PSCustomObject]@{
             Success        = $false
+            Unconfirmed    = ($lost -and $Operation -eq 'Install')
             Updates        = @()
             Count          = 0
             InstalledCount = 0
@@ -2185,6 +2209,15 @@ function Complete-InstallResult {
         }
         Write-Log "$ServerName : $($Result.Error)" "WARN"
         Add-PendingRecheck -ServerName $ServerName
+    } elseif ($Result.Unconfirmed) {
+        # The connection failed, not the install: that runs under its own task
+        # and does not need this tool. "Error" would let a reboot through.
+        Update-ServerEntry -ServerName $ServerName -Properties @{
+            Status  = "Still installing"
+            Details = "Lost contact during the install, which may still be running on the server; re-checking every $($script:RecheckInterval) min. $($Result.Error)"
+        }
+        Write-Log "$ServerName : lost contact during the install - $($Result.Error)" "WARN"
+        Add-PendingRecheck -ServerName $ServerName
     } else {
         Update-ServerEntry -ServerName $ServerName -Properties @{
             Status       = "Error"
@@ -2342,6 +2375,9 @@ function Stop-AllOperations {
     $script:SequentialRunning  = $false
     $script:RebootQueueRunning = $false
     $script:RebootVerifyScan   = $false
+    # Remembered before the list goes: a scan stopped half way leaves these as
+    # unanswered as they were.
+    $unconfirmed = @($script:PendingRechecks | ForEach-Object { $_.ServerName })
     $script:PendingRechecks.Clear()
 
     # A schedule left armed after Stop would take servers down at night that
@@ -2366,14 +2402,23 @@ function Stop-AllOperations {
     foreach ($s in @($script:ServerData)) {
         switch -Wildcard ($s.Status) {
             "Scanning*" {
-                Update-ServerEntry -ServerName $s.ServerName -Properties @{
-                    Status  = "Cancelled"
-                    Details = "Scan cancelled"
+                if ($s.ServerName -in $unconfirmed) {
+                    Update-ServerEntry -ServerName $s.ServerName -Properties @{
+                        Status  = "Still installing"
+                        Details = "Re-check stopped. The install may still be running on the server - rescan to see the result."
+                    }
+                } else {
+                    Update-ServerEntry -ServerName $s.ServerName -Properties @{
+                        Status  = "Cancelled"
+                        Details = "Scan cancelled"
+                    }
                 }
             }
             "Installing*" {
+                # Not "Cancelled": Stop does not reach the server, and a server
+                # that reads as free is one Reboot All will take down.
                 Update-ServerEntry -ServerName $s.ServerName -Properties @{
-                    Status  = "Cancelled"
+                    Status  = "Still installing"
                     Details = "Stopped watching. The install may still be running on the server - rescan to see the result."
                 }
             }

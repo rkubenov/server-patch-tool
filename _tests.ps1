@@ -320,6 +320,12 @@ Check "this is not reported as an error"       ($script:Props.Status -eq 'Still 
 Check "details say the install continues"      ($script:Props.Details -match 'still running on the server')
 Check "no rescan is started yet"               ($script:Rescans.Count -eq 0)
 
+Case "the connection dropped while the install was running"
+Invoke-Install -ServerName 'srv-l' -Result @{ Success = $false; Unconfirmed = $true; Error = 'The network path was lost' }
+Check "it is not reported as a failed install" ($script:Props.Status -eq 'Still installing')
+Check "details say contact was lost, and why"  ($script:Props.Details -match 'Lost contact.*network path was lost')
+Check "nor logged as an error"                 ((Get-LoggedLike 'ERROR|*').Count -eq 0)
+
 Case "the operation really failed"
 Invoke-Install -ServerName 'srv-f' -Result @{ Success = $false; Error = 'WinRM connection failed' }
 Check "status is an error"                     ($script:Props.Status -eq 'Error')
@@ -1003,6 +1009,12 @@ Complete-InstallResult -ServerName 'srv-slow' -Result ([PSCustomObject]@{
     Error = "Install still going after 90 minutes"; Message = 'Still running'
 })
 Check "a re-check was queued by the handler"   ($script:PendingRechecks.Count -eq 1)
+$script:PendingRechecks.Clear()
+Complete-InstallResult -ServerName 'srv-slow' -Result ([PSCustomObject]@{ Success = $false; Unconfirmed = $true; Error = 'gone' })
+Check "a lost connection queues one too"       ($script:PendingRechecks.Count -eq 1)
+Complete-InstallResult -ServerName 'srv-slow' -Result ([PSCustomObject]@{
+    Success = $false; TimedOut = $true; TaskName = 'SPT_Install_0000'; Error = 'x'; Message = 'Still running'
+})
 Check "the row says re-checking is happening"  ($script:Props.Details -match 're-checking every')
 
 
@@ -1965,6 +1977,74 @@ Check "one that has ended does not, nor another scan" ($out.Error -match 'went o
 $out = Invoke-Remote -Operation 'Install' -Tasks @($busyTask)
 Check "an install does not ask"                ($out.Error -match 'went on to do the work')
 
+# Past the question, the remote block registers a task and watches it. Everything
+# that touches the system is faked; the files go to a directory of our own.
+$script:RemoteDir = Join-Path $env:TEMP ("spt-remote-" + [guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $script:RemoteDir -Force | Out-Null
+function Invoke-RemoteWatch {
+    param([string]$Operation, [scriptblock]$WhileWaiting)
+    $script:Unregistered = @(); $script:WhileWaiting = $WhileWaiting
+    Get-ChildItem -LiteralPath $script:RemoteDir -Recurse -File | Remove-Item -Force
+    function New-PSSession { 'session' }
+    function Remove-PSSession { }
+    function Invoke-Command { param($Session, $ArgumentList, $ScriptBlock, $ErrorAction) & $ScriptBlock @ArgumentList }
+    function Get-Acl { New-Object System.Security.AccessControl.DirectorySecurity }
+    function Set-Acl { }
+    function New-ScheduledTaskAction { }
+    function New-ScheduledTaskPrincipal { }
+    function Register-ScheduledTask { }
+    function Start-ScheduledTask { }
+    function Get-ScheduledTask { }
+    function Unregister-ScheduledTask { param($TaskName) $script:Unregistered += $TaskName }
+    function Start-Sleep { & $script:WhileWaiting }
+    $saved = $env:ProgramData
+    try {
+        $env:ProgramData = $script:RemoteDir
+        & $remote 'srv-s' $null '# payload' 60 $Operation
+    } finally { $env:ProgramData = $saved }
+}
+function Get-RemoteFiles { @(Get-ChildItem -LiteralPath $script:RemoteDir -Recurse -File) }
+$drop   = { throw (New-Object System.Management.Automation.Remoting.PSRemotingTransportException 'The network path was lost') }
+$finish = {
+    $ps1 = Get-ChildItem -LiteralPath $script:RemoteDir -Recurse -Filter *.ps1
+    Set-Content -LiteralPath ($ps1.FullName -replace '\.ps1$', '.result.json') -Value '{ "Success": true }'
+}
+
+Case "an install whose watch is cut off stays findable on the server"
+$out = Invoke-RemoteWatch -Operation 'Install' -WhileWaiting $drop
+Check "the outcome is reported as unknown"     ($out.Unconfirmed -and -not $out.Success)
+Check "with the cause"                         ($out.Error -match 'network path was lost')
+Check "its task is not removed"                ($script:Unregistered.Count -eq 0)
+Check "nor its script"                         ((Get-RemoteFiles).Count -eq 1)
+
+Case "a scan that is cut off leaves nothing behind"
+$out = Invoke-RemoteWatch -Operation 'Scan' -WhileWaiting $drop
+Check "it is an ordinary failure"              (-not $out.Unconfirmed -and -not $out.Success)
+Check "its task is removed"                    ($script:Unregistered.Count -eq 1)
+Check "and its files"                          ((Get-RemoteFiles).Count -eq 0)
+
+Case "an install watched to the end is cleaned up as before"
+$out = Invoke-RemoteWatch -Operation 'Install' -WhileWaiting $finish
+Check "the result arrives"                     ($out.Success)
+Check "the task is removed"                    ($script:Unregistered.Count -eq 1)
+Check "and its files"                          ((Get-RemoteFiles).Count -eq 0)
+
+Case "an install that never reached the server is a plain failure"
+function Invoke-NoContact {
+    param([scriptblock]$Connect, [scriptblock]$Run)
+    function New-PSSession { & $Connect }
+    function Remove-PSSession { }
+    function Invoke-Command { & $Run }
+    & $remote 'srv-s' $null 'payload' 60 'Install'
+}
+$out = Invoke-NoContact -Connect $drop -Run { }
+Check "no connection, nothing started"         ($out.Error -match 'network path was lost' -and -not $out.Unconfirmed)
+$out = Invoke-NoContact -Connect { 'session' } -Run { throw (New-Object System.Management.Automation.RemoteException 'Access to the folder is denied') }
+Check "an error from the server is an answer"  ($out.Error -match 'folder is denied' -and -not $out.Unconfirmed)
+$out = Invoke-NoContact -Connect { 'session' } -Run { }
+Check "silence after the hand-over is not"     ($out.Unconfirmed)
+Remove-Item -LiteralPath $script:RemoteDir -Recurse -Force -ErrorAction SilentlyContinue
+
 # -- The queue draining is what ends the window -------------------------------
 Invoke-Expression (Get-FunctionText -Name 'Step-RebootQueue')
 
@@ -2005,6 +2085,38 @@ Check "the plan is gone"                       ($null -eq $script:PatchWindow)
 Check "so is its file"                         (-not (Test-Path -LiteralPath $script:PatchWindowFile))
 Check "the scan gate is lifted"                (-not $script:RebootVerifyScan)
 Check "the log says why"                       ((Get-LoggedLike 'WARN|*cancelled: Stopped by user*').Count -eq 1)
+
+Case "Stop does not declare a running install over"
+$rowUpdateStub = ${function:Update-ServerEntry}
+function Update-ServerEntry {
+    param([string]$ServerName, [hashtable]$Properties)
+    $row = $script:ServerData | Where-Object { $_.ServerName -eq $ServerName }
+    foreach ($k in $Properties.Keys) { $row.$k = $Properties[$k] }
+}
+Reset-Pw
+Set-PwGrid @(
+    @('SRV-A', 'Installing...', 'Yes'),
+    @('SRV-B', 'Scanning...',   'Yes'),
+    @('SRV-C', 'Scanning...',   'Yes'))
+$script:PendingRechecks.Clear()
+Add-PendingRecheck -ServerName 'SRV-B'
+Stop-AllOperations -Reason 'Stopped by user'
+Check "the install is still taken as running"  ($script:ServerData[0].Status -eq 'Still installing')
+Check "so is one whose re-check was stopped"   ($script:ServerData[1].Status -eq 'Still installing')
+Check "an ordinary scan is just cancelled"     ($script:ServerData[2].Status -eq 'Cancelled')
+Check "Reboot All takes neither install"       (((Split-RebootCandidates -Servers @($script:ServerData)).Ready.ServerName -join ',') -eq 'SRV-C')
+Check "and nothing is re-checked after Stop"   ($script:PendingRechecks.Count -eq 0)
+Set-Item function:Update-ServerEntry $rowUpdateStub
+
+Case "closing the tool does not declare it over either"
+Invoke-Expression (Get-FunctionText -Name 'Load-ServerList')
+Invoke-Expression (Get-FunctionText -Name 'New-ServerEntry')
+$script:DataFile = Join-Path $pwDir 'servers.json'
+Set-Content -LiteralPath $script:DataFile -Encoding UTF8 -Value '[{"Name":"SRV-A","Status":"Installing...","RebootRequired":"Yes"},{"Name":"SRV-B","Status":"Scanning...","RebootRequired":"Yes"}]'
+$script:ServerData = [System.Collections.ObjectModel.ObservableCollection[PSObject]]::new()
+Load-ServerList
+Check "the install comes back as unfinished"   ($script:ServerData[0].Status -eq 'Still installing')
+Check "a scan comes back as interrupted"       ($script:ServerData[1].Status -eq 'Interrupted')
 
 Remove-Item -LiteralPath $pwDir -Recurse -Force -ErrorAction SilentlyContinue
 
