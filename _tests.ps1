@@ -213,6 +213,15 @@ Check "newly started job stayed in ActiveJobs" (@($script:ActiveJobs).Name -cont
 Check "nothing logged as a job error"          ((Get-LoggedLike '*Job error*').Count -eq 0)
 Check "finished job disposed exactly once"     (@($script:Disposed | Where-Object { $_ -eq 'first' }).Count -eq 1)
 
+Case "a changed row is written out by the next tick, not at exit"
+$script:Saves = 0
+function Save-ServerList { $script:Saves++; $script:ListChanged = $false }
+Invoke-Tick
+Check "nothing changed, nothing written"       ($script:Saves -eq 0)
+$script:ListChanged = $true
+Invoke-Tick; Invoke-Tick
+Check "a change is written once"               ($script:Saves -eq 1)
+
 Case "the next tick must not process the same job again"
 $script:Ran = @(); $script:Logged = @()
 Invoke-Tick
@@ -1382,11 +1391,15 @@ $script:ExcludedKB = @()
 Check "and nothing comes back"                 ((Load-ExcludedKB).Count -eq 0)
 
 Case "the list reaches the server as a prelude"
+Invoke-Expression (Get-FunctionText -Name 'Get-ExcludedKBPrelude')
+Invoke-Expression (Get-FunctionText -Name 'Get-ScanPayload')
+$script:ScanPayload = "# the scan"
 $script:ExcludedKB = @('5120238','5034441')
 $payload   = Get-InstallPayload
 $firstLine = ($payload -split '\r\n')[0]
 Check "the assignment comes first"             ($firstLine -eq ('$' + "ExcludedKB = @('5120238','5034441')"))
 Check "the real payload follows"               ($payload -match 'the real payload goes here')
+Check "a scan gets the list too"               ((Get-ScanPayload) -eq ("$firstLine`r`n" + '# the scan'))
 $script:ExcludedKB = @()
 $firstLine = ((Get-InstallPayload) -split '\r\n')[0]
 Check "an empty list still assigns"            ($firstLine -eq ('$' + "ExcludedKB = @()"))
@@ -2086,6 +2099,7 @@ Check "the scan was not asked to hand on"      ($script:ScanHandsOn -eq $false)
 Check "it reports that it did not hand on"     ($out[0] -eq $false)
 
 Invoke-Expression (Get-FunctionText -Name 'Invoke-ScanServer')
+Invoke-Expression (Get-FunctionText -Name 'Get-ScanPayload')
 Invoke-Expression (Get-FunctionText -Name 'Complete-ScanResult')
 Invoke-Expression (Get-FunctionText -Name 'Test-InstallUnconfirmed')
 $script:CredOk = $true
@@ -2102,6 +2116,7 @@ $script:CredOk = $true
 $script:Advanced = 0; $script:Launched = $null
 Invoke-ScanServer -ServerName 'srv-s' -NoProgress -ThenStepRebootQueue
 Check "not while the scan is still running"    ($script:Advanced -eq 0)
+Check "it carries the held-back list"          ($script:Launched.Arguments[2] -like '$ExcludedKB = @(*')
 & $script:Launched.OnComplete ([PSCustomObject]@{ Success = $true; Count = 0; RebootRequired = $false; Updates = @() })
 Check "exactly once when it finishes"          ($script:Advanced -eq 1)
 
@@ -2169,6 +2184,14 @@ Check "nor with another scan already running"  ((Get-ScanRow).Status -eq 'Still 
 Reset-ScanRow 'Up to date'
 Invoke-ScanWith $dead
 Check "an ordinary failed scan is an error"    ((Get-ScanRow).Status -eq 'Error')
+
+Case "held-back updates do not make a server look unpatched"
+Reset-ScanRow 'Scanning...'
+Invoke-ScanWith ([PSCustomObject]@{ Success = $true; Count = 0; RebootRequired = $false; Updates = @(); HeldBack = @('KB5120238: Update H') })
+Check "the row is up to date"                  ((Get-ScanRow).Status -eq 'Up to date' -and (Get-ScanRow).Available -eq '0')
+Check "and names what is held back"            ((Get-ScanRow).Details -match 'Held back.*KB5120238')
+Check "so does the log"                        ((Get-LoggedLike '*(1 held back)*').Count -eq 1)
+Check "nobody is sent to look at it"           (-not (Get-AttentionText -Entry (Get-ScanRow)))
 
 Case "a server that says it is still installing is believed"
 Reset-ScanRow 'Cancelled' 'Yes'
@@ -2491,7 +2514,76 @@ Check "the install comes back as unfinished"   ($script:ServerData[0].Status -eq
 Check "a scan comes back as interrupted"       ($script:ServerData[1].Status -eq 'Interrupted')
 Check "so does a check before an install"      ($script:ServerData[2].Status -eq 'Interrupted')
 
+Case "the saved list follows the grid"
+Invoke-Expression (Get-FunctionText -Name 'Save-ServerList')
+function Read-Saved { $script:ServerData = [System.Collections.ObjectModel.ObservableCollection[PSObject]]::new(); Load-ServerList; @($script:ServerData) }
+$script:ListChanged = $true
+$script:ServerData[0].Details = 'kept'
+Save-ServerList
+$back = @(Read-Saved)
+Check "results survive"                        ($back.Count -eq 3 -and $back[0].Details -eq 'kept')
+Check "the change is marked as written"        (-not $script:ListChanged)
+$script:ServerData.RemoveAt(2); $script:ServerData.RemoveAt(1)
+Save-ServerList
+Check "a list of one comes back"               (@(Read-Saved).Count -eq 1)
+$script:ServerData.Clear()
+Save-ServerList
+Check "a cleared list stays cleared"           (@(Read-Saved).Count -eq 0)
+Check "no temporary file is left"              (-not (Test-Path -LiteralPath "$($script:DataFile).tmp"))
+
+Case "a list that cannot be written"
+$script:ServerData.Add((New-ServerEntry -Name 'srv-a'))
+Save-ServerList
+$lock = [System.IO.File]::Open($script:DataFile, 'Open', 'Read', 'None')
+$script:Logged = @()
+Save-ServerList; Save-ServerList
+$lock.Dispose()
+Check "is said once"                           ((Get-LoggedLike 'WARN|Could not save*').Count -eq 1)
+Check "and the old one is intact"              (@(Read-Saved).Count -eq 1)
+
+Case "a list that cannot be read is kept aside"
+Set-Content -LiteralPath $script:DataFile -Encoding UTF8 -Value '[{"Name":"SRV-A",'
+Read-Saved | Out-Null
+Save-ServerList
+Check "the damaged file is still there"        ((Get-Content -LiteralPath "$($script:DataFile).unreadable" -Raw) -match 'SRV-A')
+function Save-ServerList { }
+
 Remove-Item -LiteralPath $pwDir -Recurse -Force -ErrorAction SilentlyContinue
+
+
+# =============================================================================
+Section "Telling a reboot from a corrected clock"
+# The server's own boot time moves with its clock. What is run here is the
+# monitor itself, against a server whose clock and uptime are set by hand.
+# =============================================================================
+function New-PSSession { 'session' }
+function Remove-PSSession { }
+function Invoke-Command { param($Session, $ScriptBlock, $ErrorAction) & $ScriptBlock }
+function Get-CimInstance {
+    [PSCustomObject]@{ LocalDateTime = $script:Srv.Clock; LastBootUpTime = $script:Srv.Clock.AddSeconds(-$script:Srv.Uptime) }
+}
+function Restart-Computer { }
+function Test-Connection { $true }
+function Start-Sleep { Microsoft.PowerShell.Utility\Start-Sleep -Milliseconds 100 }
+Invoke-Expression (Get-AssignmentText -VariablePath '$script:RebootScript')
+Invoke-Expression (Get-AssignmentText -VariablePath '$script:RebootMonitorScript')
+function Watch-Server { param($Before) & $script:RebootMonitorScript 'srv-t' $null $Before 1 }
+
+$script:Srv = @{ Clock = [datetime]'2030-01-01 02:00'; Uptime = 86400 }
+$before = (& $script:RebootScript 'srv-t' $null).BootBefore
+Case "the clock is put right while the server has not gone down yet"
+foreach ($shift in 7200, -7200, 5) {
+    $script:Srv.Clock = ([datetime]'2030-01-01 02:00').AddSeconds($shift)
+    Check "a shift of $shift s is not a reboot"  ((Watch-Server $before).Phase -ne 'Online')
+}
+Case "the server really restarted"
+$script:Srv = @{ Clock = [datetime]'2030-01-01 02:05'; Uptime = 20 }
+Check "it is back"                             ((Watch-Server $before).Phase -eq 'Online')
+$script:Srv.Clock = [datetime]'2029-12-31 23:00'
+Check "whatever its clock says now"            ((Watch-Server $before).Phase -eq 'Online')
+foreach ($fn in 'New-PSSession', 'Remove-PSSession', 'Invoke-Command', 'Get-CimInstance', 'Restart-Computer', 'Test-Connection', 'Start-Sleep') {
+    Remove-Item -LiteralPath "function:$fn"
+}
 
 
 # =============================================================================
@@ -2511,7 +2603,7 @@ function Invoke-Payload {
     Get-ChildItem -LiteralPath $payloadDir -File | Remove-Item -Force
 
     $script:FakeUpdates = @($Updates.Keys | ForEach-Object {
-        [PSCustomObject]@{ Title = $_; KBArticleIDs = @('1'); EulaAccepted = $true; MsrcSeverity = ''
+        [PSCustomObject]@{ Title = $_; KBArticleIDs = @(@($Updates[$_])[2]); EulaAccepted = $true; MsrcSeverity = ''
                            MaxDownloadSize = 1MB; IsDownloaded = $false; Codes = $Updates[$_] }
     })
     function New-Coll {
@@ -2589,6 +2681,15 @@ Check "that names both"                        ($r.Error -match 'None of the 2.*
 Case "everything goes well"
 $r = Invoke-Payload 'InstallPayload' ([ordered]@{ A = @(0,0); B = @(0,0) })
 Check "nothing is reported as failed"          ($r.Success -and $r.FailedCount -eq 0 -and $r.Message -eq 'Installed 2 update(s)')
+
+Case "a scan tells held-back updates apart"
+$script:ExcludedKB = @('5120238')
+$r = Invoke-Payload 'ScanPayload' ([ordered]@{ A = @(0,0,'5000001'); H = @(0,0,@('4000000','5120238')) })
+Check "only the other one counts"              ($r.Count -eq 1 -and @($r.Updates).Count -eq 1 -and $r.Updates[0].Title -eq 'A')
+Check "the held-back one is named"             (@($r.HeldBack).Count -eq 1 -and $r.HeldBack[0] -eq 'KB5120238: H')
+$r = Invoke-Payload 'InstallPayload' ([ordered]@{ A = @(0,0,'5000001'); H = @(0,0,@('4000000','5120238')) })
+Check "the install agrees"                     ($r.InstalledCount -eq 1 -and $r.HeldBack[0] -eq 'KB5120238')
+$script:ExcludedKB = @()
 
 foreach ($p in 'InstallPayload', 'ScanPayload') {
     Case "the result of $p appears only when it is complete"
@@ -2788,7 +2889,7 @@ $script:RebootQueue.Clear()
 function Reset-Watch {
     $script:Logged = @(); $script:Sent = @()
     $script:ActiveJobs.Clear(); $script:SequentialQueue.Clear(); $script:RebootQueue.Clear()
-    $script:BatchWatch = $null
+    $script:BatchWatches = @()
 }
 # The real Send-Notification is under test above; here the hook is watched.
 function Send-Notification {
@@ -2845,7 +2946,21 @@ Case "a run nobody wants mailed is not watched at all"
 Reset-Watch
 $script:Smtp = New-TestSmtp -Events @{ Install = $false }
 Check "the watch is not armed"                 (-not (Start-BatchWatch -Kind 'Install' -Label 'Install all' -Servers @('SRV-A')))
-Check "and nothing is carried"                 ($null -eq $script:BatchWatch)
+Check "and nothing is carried"                 ($script:BatchWatches.Count -eq 0)
+
+Case "a second run does not cost the first its report"
+Reset-Watch
+$script:Smtp = New-TestSmtp -Events @{ Install = $true }
+Set-PwGrid @(
+    @('SRV-A', 'Up to date',    'No'),
+    @('SRV-B', 'Installing...', 'No'))
+Start-BatchWatch -Kind 'Install' -Label 'Run one' -Servers @('SRV-A') | Out-Null
+Start-BatchWatch -Kind 'Install' -Label 'Run two' -Servers @('SRV-B') | Out-Null
+Check "both wait for the last one"             (-not (Step-BatchWatch) -and $script:Sent.Count -eq 0)
+Set-PwRow 'SRV-B' 'Up to date' 'No'
+Check "then both are sent"                     ((Step-BatchWatch) -and $script:Sent.Count -eq 2)
+Check "each under its own name"                (($script:Sent.Summary -join '|') -match '^Run one finished: 1 server.*\|Run two finished: 1 server')
+Check "and only once"                          (-not (Step-BatchWatch) -and $script:Sent.Count -eq 2)
 
 Remove-Item -LiteralPath $mailDir -Recurse -Force -ErrorAction SilentlyContinue
 

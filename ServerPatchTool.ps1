@@ -626,6 +626,13 @@ $script:SequentialQueue = [System.Collections.Generic.Queue[string]]::new()
 $script:SequentialRunning = $false
 
 # -- Persistent Storage --------------------------------------------------------
+# Set whenever a row changes; the job timer then writes the list out. Saving
+# only on exit meant a workstation that crashed at night came back with a grid
+# from before the evening's scans and installs, and a restored patch window
+# went by that.
+$script:ListChanged = $false
+$script:SaveProblem = ""
+
 function Save-ServerList {
     # Scan results are persisted too, so a restart no longer wipes the picture
     # of the estate. LastScan travels with them, which is what tells the user
@@ -645,7 +652,30 @@ function Save-ServerList {
             InstallIssue   = $_.InstallIssue
         }
     })
-    $data | ConvertTo-Json -Depth 5 | Set-Content -Path $script:DataFile -Encoding UTF8 -Force
+    # Cleared first: a list that cannot be written is tried again at the next
+    # change, not twice a second.
+    $script:ListChanged = $false
+    try {
+        # -InputObject, not a pipeline: an empty list sends nothing down a
+        # pipeline, so the file kept the servers that had just been removed.
+        # Written aside and swapped in, because this now happens in the middle
+        # of runs, and a crash half way must not cost the whole list.
+        $temp = "$($script:DataFile).tmp"
+        ConvertTo-Json -InputObject $data -Depth 5 |
+            Set-Content -LiteralPath $temp -Encoding UTF8 -Force -ErrorAction Stop
+        if (Test-Path -LiteralPath $script:DataFile) {
+            [System.IO.File]::Replace($temp, $script:DataFile, [NullString]::Value)
+        } else {
+            Move-Item -LiteralPath $temp -Destination $script:DataFile -ErrorAction Stop
+        }
+        $script:SaveProblem = ""
+    } catch {
+        # Said once, not at every change.
+        if ($script:SaveProblem -ne $_.Exception.Message) {
+            $script:SaveProblem = $_.Exception.Message
+            Write-Log "Could not save the server list: $($script:SaveProblem)" "WARN"
+        }
+    }
 }
 
 function Load-ServerList {
@@ -698,7 +728,10 @@ function Load-ServerList {
             }
             Write-Log "Loaded $(@($raw).Count) server(s) from saved list"
         } catch {
-            Write-Log "Failed to load saved server list: $($_.Exception.Message)" "WARN"
+            # The next save would replace it with whatever was read so far.
+            $kept = "$($script:DataFile).unreadable"
+            Copy-Item -LiteralPath $script:DataFile -Destination $kept -Force -ErrorAction SilentlyContinue
+            Write-Log "Failed to load saved server list: $($_.Exception.Message). A copy of the file was kept as $kept" "WARN"
         }
     }
     Update-ServerCount
@@ -1395,8 +1428,19 @@ try {
     $searchResult  = $searcher.Search("IsInstalled=0 AND IsHidden=0")
     Log "Found $($searchResult.Updates.Count) update(s)"
 
+    # Held-back updates are told apart, with the same test the install uses. An
+    # install never takes them, so counting them as available left a server that
+    # was as patched as it was meant to be "in need of attention" for good.
+    if (-not $ExcludedKB) { $ExcludedKB = @() }
     $updates = @()
+    $held    = @()
     foreach ($u in $searchResult.Updates) {
+        $hit = @(@($u.KBArticleIDs) | Where-Object { $ExcludedKB -contains "$_" })
+        if ($hit.Count -gt 0) {
+            $held += "KB$($hit[0]): $($u.Title)"
+            Log "Held back KB$($hit[0]): $($u.Title)"
+            continue
+        }
         $severity = "Unspecified"
         if ($u.MsrcSeverity) { $severity = $u.MsrcSeverity }
         $updates += @{
@@ -1423,7 +1467,8 @@ try {
     $result = @{
         Success        = $true
         Updates        = $updates
-        Count          = $searchResult.Updates.Count
+        Count          = $updates.Count
+        HeldBack       = $held
         RebootRequired = $rebootRequired
         Error          = $null
     }
@@ -2010,10 +2055,12 @@ function Set-ExcludedKB {
 # $script:InstallPayload itself a plain script that the validator can parse.
 # The numbers are digits only by the time they get here, so there is nothing to
 # quote around.
-function Get-InstallPayload {
+function Get-ExcludedKBPrelude {
     $quoted = @($script:ExcludedKB | ForEach-Object { "'$_'" }) -join ','
-    return "`$ExcludedKB = @($quoted)`r`n" + $script:InstallPayload
+    return "`$ExcludedKB = @($quoted)`r`n"
 }
+function Get-InstallPayload { return (Get-ExcludedKBPrelude) + $script:InstallPayload }
+function Get-ScanPayload    { return (Get-ExcludedKBPrelude) + $script:ScanPayload }
 
 function Get-InstallTimeout {
     $item = $ui.cboInstallTimeout.SelectedItem
@@ -2039,15 +2086,23 @@ function Get-RebootTimeout {
 
 # Reboot: triggers the restart and records the boot time beforehand, so the
 # monitor can later prove the machine really came back rather than guessing.
+#
+# The boot time is not taken from the server's clock. Windows moves that value
+# whenever the clock is corrected, and a time service putting it right during
+# the watch looked exactly like a completed reboot. What the server is asked for
+# is how long it has been up, and the moment it booted is worked out on this
+# computer's own steady counter, which no clock change touches.
 $script:RebootScript = {
     param([string]$ServerName, [PSCredential]$Credential)
     $bootBefore = $null
     try {
         $session = New-PSSession -ComputerName $ServerName -Credential $Credential -ErrorAction Stop
         try {
-            $bootBefore = Invoke-Command -Session $session -ErrorAction Stop -ScriptBlock {
-                (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
+            $uptime = Invoke-Command -Session $session -ErrorAction Stop -ScriptBlock {
+                $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+                ($os.LocalDateTime.ToUniversalTime() - $os.LastBootUpTime.ToUniversalTime()).TotalSeconds
             }
+            $bootBefore = [System.Diagnostics.Stopwatch]::GetTimestamp() / [System.Diagnostics.Stopwatch]::Frequency - [double]$uptime
         } finally {
             Remove-PSSession $session -ErrorAction SilentlyContinue
         }
@@ -2081,15 +2136,18 @@ $script:RebootMonitorScript = {
 
     # Probe over WinRM rather than ICMP: ping is commonly blocked by policy on
     # servers, and that made the old monitor report healthy hosts as offline.
-    # Returns the remote boot time, or $null when unreachable.
+    # Returns the moment the server booted, on the same counter as $BootBefore
+    # (see $script:RebootScript), or $null when unreachable.
     $probe = {
         param([string]$Name, [PSCredential]$Cred)
         try {
             $s = New-PSSession -ComputerName $Name -Credential $Cred -ErrorAction Stop
             try {
-                return Invoke-Command -Session $s -ErrorAction Stop -ScriptBlock {
-                    (Get-CimInstance Win32_OperatingSystem -ErrorAction Stop).LastBootUpTime
+                $uptime = Invoke-Command -Session $s -ErrorAction Stop -ScriptBlock {
+                    $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
+                    ($os.LocalDateTime.ToUniversalTime() - $os.LastBootUpTime.ToUniversalTime()).TotalSeconds
                 }
+                return ([System.Diagnostics.Stopwatch]::GetTimestamp() / [System.Diagnostics.Stopwatch]::Frequency - [double]$uptime)
             } finally { Remove-PSSession $s -ErrorAction SilentlyContinue }
         } catch { return $null }
     }
@@ -2132,8 +2190,10 @@ $script:RebootMonitorScript = {
                     $sawDown = $true
                     continue
                 }
-                if ($BootBefore) {
-                    if ([datetime]$boot -ne [datetime]$BootBefore) {
+                if ($null -ne $BootBefore) {
+                    # A minute's grace for a slow answer: the same boot never
+                    # comes out at quite the same moment twice.
+                    if ($boot - $BootBefore -gt 60) {
                         return [PSCustomObject]@{
                             Phase = "Online"; Error = $null; Attempts = $attempts
                         }
@@ -2333,6 +2393,8 @@ $script:JobTimer.Add_Tick({
     try { Step-PatchWindow } catch { Write-Log "Patch window: $($_.Exception.Message)" "ERROR" }
     try { Step-BatchWatch | Out-Null } catch { Write-Log "Run report: $($_.Exception.Message)" "ERROR" }
 
+    if ($script:ListChanged) { Save-ServerList }
+
     # Update progress
     if ($script:ActiveJobs.Count -eq 0) {
         Show-Progress -Visible $false
@@ -2351,6 +2413,7 @@ function Update-ServerEntry {
         [string]$ServerName,
         [hashtable]$Properties
     )
+    $script:ListChanged = $true
     $window.Dispatcher.Invoke([action]{
         $entry = $script:ServerData | Where-Object { $_.ServerName -eq $ServerName } | Select-Object -First 1
         if ($entry) {
@@ -2605,7 +2668,7 @@ function Stop-AllOperations {
 
     # A stopped run has no result worth mailing as "finished". The halt itself
     # is reported by the guard that raised it.
-    $script:BatchWatch = $null
+    $script:BatchWatches = @()
 
     # Jobs that were still waiting for the logon check: nothing reached these
     # servers, whatever the row says.
@@ -2700,6 +2763,8 @@ function Complete-ScanResult {
         $details = if ($r.Count -gt 0) {
             ($r.Updates | ForEach-Object { "KB$($_.KB): $($_.Title)" }) -join "; "
         } else { "No pending updates" }
+        $held = @($r.HeldBack | Where-Object { $_ })
+        if ($held.Count -gt 0) { $details += ". Held back, not counted: $($held -join '; ')" }
 
         # The scan knows what is missing, not why. Without this, a failed
         # install turned into an ordinary "Available (1)" a minute later and
@@ -2721,7 +2786,7 @@ function Complete-ScanResult {
             UpdateList     = $r.Updates
             InstallIssue   = $issue
         }
-        Write-Log "$ServerName : $status$(if($r.RebootRequired){' (reboot required)'})"
+        Write-Log "$ServerName : $status$(if($held.Count -gt 0){" ($($held.Count) held back)"})$(if($r.RebootRequired){' (reboot required)'})"
         # Answered. Left queued, the re-check would go on casting doubt on this
         # server until it next came due.
         if (@($script:PendingRechecks | Where-Object { $_.ServerName -eq $ServerName }).Count -gt 0) {
@@ -2782,7 +2847,7 @@ function Invoke-ScanServer {
     Write-Log "Scanning $ServerName for updates..."
 
     $cred = Get-ServerCredential -ServerName $ServerName
-    Start-AsyncJob -ScriptBlock $script:RunAsSystemScript -Arguments @($ServerName, $cred, $script:ScanPayload, $script:ScanTimeout, 'Scan') `
+    Start-AsyncJob -ScriptBlock $script:RunAsSystemScript -Arguments @($ServerName, $cred, (Get-ScanPayload), $script:ScanTimeout, 'Scan') `
                    -State (Get-LogonState -Credential $cred) -HoldFor $ServerName -OnComplete {
         param($result)
         Complete-ScanResult -ServerName $ServerName -Result ($result | Select-Object -First 1) -InstallUnconfirmed $unconfirmed
@@ -3741,8 +3806,9 @@ function Send-Notification {
 # -- Watching a run started by hand -------------------------------------------
 # A parallel batch has no single completion point: every server finishes on its
 # own. So the run is watched the way the patch window is - by the job timer,
-# until nothing in the batch is busy any more.
-$script:BatchWatch = $null
+# until nothing in the batch is busy any more. A list, because a second run may
+# be started while the first is going, and each owes its own report.
+$script:BatchWatches = @()
 
 # Statuses that would make an operator look at that server in the morning.
 $script:AttentionStatuses = @("Error", "Blocked", "Offline", "Partially Online", "Cancelled",
@@ -3772,7 +3838,7 @@ function Start-BatchWatch {
     param([string]$Kind, [string]$Label, [string[]]$Servers)
     # Nothing to report to: do not carry state nobody reads.
     if (-not (Test-NotificationEvent -Event $Kind)) { return $false }
-    $script:BatchWatch = [PSCustomObject]@{
+    $script:BatchWatches += [PSCustomObject]@{
         Kind    = $Kind
         Label   = $Label
         Servers = [string[]]@($Servers)
@@ -3814,22 +3880,27 @@ function Get-BatchReport {
 
 # Driven by the job timer, like Step-PatchWindow.
 function Step-BatchWatch {
-    $w = $script:BatchWatch
-    if (-not $w) { return $false }
+    if ($script:BatchWatches.Count -eq 0) { return $false }
     # A queue still holding servers means the run has not finished, even when
     # nothing is busy at this instant - between two servers, briefly, nothing is.
     if ($script:SequentialQueue.Count -gt 0 -or $script:RebootQueue.Count -gt 0) { return $false }
-    # A monitor or a confirming scan still out belongs to this run too.
+    # A monitor or a confirming scan still out may belong to any of the runs, so
+    # runs that overlap are reported together, once the last of them is over.
     if ($script:ActiveJobs.Count -gt 0) { return $false }
-    foreach ($name in $w.Servers) {
+    foreach ($name in $script:BatchWatches.Servers) {
         $entry = $script:ServerData | Where-Object { $_.ServerName -eq $name } | Select-Object -First 1
         if ($entry -and $entry.Status -in $script:BatchWatchBusy) { return $false }
     }
 
-    $script:BatchWatch = $null
-    $report = Get-BatchReport -Kind $w.Kind -Label $w.Label -Servers $w.Servers
-    Write-Log "$($report.Summary)"
-    return (Send-Notification -Event $w.Kind -Summary $report.Summary -Lines $report.Lines)
+    $finished = $script:BatchWatches
+    $script:BatchWatches = @()
+    $sent = $false
+    foreach ($w in $finished) {
+        $report = Get-BatchReport -Kind $w.Kind -Label $w.Label -Servers $w.Servers
+        Write-Log "$($report.Summary)"
+        if (Send-Notification -Event $w.Kind -Summary $report.Summary -Lines $report.Lines) { $sent = $true }
+    }
+    return $sent
 }
 
 function Complete-Notification {

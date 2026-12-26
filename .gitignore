@@ -1,5 +1,6 @@
 # Local server list (contains infrastructure host names)
 servers.json
+servers.json.unreadable
 
 # Tool logs
 logs/
