@@ -786,6 +786,51 @@ $calls  = @([regex]::Matches($source, 'Start-AsyncJob -ScriptBlock \$script:(Run
 Check "scan, pre-flight, install, 3 reboots"   ($calls.Count -eq 6)
 Check "each names its account and server"      (@($calls | Where-Object { $_ -match '-State \(Get-LogonState -Credential \$cred\) -HoldFor \$' }).Count -eq 6)
 
+# -- A box nobody closes ------------------------------------------------------
+# With a real dispatcher and timer. The box is replaced by a modal loop, which
+# is what a message box is.
+Case "a notice left on the screen does not stop the job timer"
+Add-Type -AssemblyName WindowsBase
+Invoke-Expression (Get-FunctionText -Name 'Show-Notice')
+$windowStub = $window
+$window = [PSCustomObject]@{ Dispatcher = [System.Windows.Threading.Dispatcher]::CurrentDispatcher }
+$box = @{ Ticks = 0; Open = $false; During = 0; Shown = ''; Main = (New-Object System.Windows.Threading.DispatcherFrame) }
+function Open-NoticeBox {
+    param([string]$Text, [string]$Title, [string]$Icon)
+    $box.Shown = "$Icon|$Title|$Text"
+    $box.Open  = $true
+    $frame = New-Object System.Windows.Threading.DispatcherFrame
+    $close = New-Object System.Windows.Threading.DispatcherTimer
+    $close.Interval = [TimeSpan]::FromMilliseconds(600)
+    $close.Add_Tick({ $close.Stop(); $frame.Continue = $false }.GetNewClosure())
+    $close.Start()
+    [System.Windows.Threading.Dispatcher]::PushFrame($frame)
+    $box.Open = $false
+    $box.Main.Continue = $false
+}
+$jobTimer = New-Object System.Windows.Threading.DispatcherTimer
+$jobTimer.Interval = [TimeSpan]::FromMilliseconds(50)
+$jobTimer.Add_Tick({
+    $box.Ticks++
+    if ($box.Open) { $box.During++ }
+    if ($box.Ticks -eq 1) { Show-Notice -Text 'text' -Title 'title' -Icon 'Warning' }
+    if ($box.Ticks -gt 200) { $box.Main.Continue = $false }
+})
+$jobTimer.Start()
+[System.Windows.Threading.Dispatcher]::PushFrame($box.Main)
+$jobTimer.Stop()
+Check "the notice is shown as given"           ($box.Shown -eq 'Warning|title|text')
+Check "the timer keeps ticking behind it"      ($box.During -ge 3)
+$window = $windowStub
+
+Case "no finished job opens a box of its own"
+$boxes = @([regex]::Matches((Get-Content -LiteralPath (Join-Path $PSScriptRoot 'ServerPatchTool.ps1') -Raw),
+    '(?s)-OnComplete \{.*?\n *\}(\.GetNewClosure\(\))?') | Where-Object { $_.Value -match 'MessageBox' })
+Check "callbacks go through Show-Notice"       ($boxes.Count -eq 0)
+foreach ($f in 'Complete-CredentialTest', 'Step-AuthLockdown', 'Show-AuthHaltNotice', 'Send-TestNotification') {
+    Check "$f does too"                        ((Get-FunctionText -Name $f) -notmatch 'MessageBox')
+}
+
 
 # =============================================================================
 Section "Credential test"
@@ -934,6 +979,14 @@ Section "Sequential queue tail"
 # =============================================================================
 Invoke-Expression (Get-FunctionText -Name 'Step-SequentialInstallQueue')
 Invoke-Expression (Get-FunctionText -Name 'Step-RebootQueue')
+Invoke-Expression (Get-FunctionText -Name 'Get-PatchWindowRebootList')
+Invoke-Expression (Get-AssignmentText -VariablePath '$script:PatchWindowBusy')
+$script:PatchWindow = $null
+$script:ServerData  = @(
+    [PSCustomObject]@{ ServerName = 'srv-2';    Status = 'Reboot Required';  RebootRequired = 'Yes' }
+    [PSCustomObject]@{ ServerName = 'srv-3';    Status = 'Reboot Required';  RebootRequired = 'Yes' }
+    [PSCustomObject]@{ ServerName = 'srv-busy'; Status = 'Installing...';    RebootRequired = 'Yes' }
+    [PSCustomObject]@{ ServerName = 'srv-done'; Status = 'Up to date';       RebootRequired = 'No' })
 
 $script:Started = @()
 function Invoke-InstallServerSequential { param($ServerName) $script:Started += $ServerName }
@@ -984,6 +1037,26 @@ $script:RebootQueue.Enqueue('srv-3')
 Step-RebootQueue -AfterFailure
 Check "the queue is not abandoned"             ($script:Started -contains 'srv-3')
 Check "the log says why it moved on"           ((Get-LoggedLike '*previous failed*').Count -eq 1)
+
+Case "servers that changed while they were queued are passed over"
+$script:Started = @(); $script:Logged = @()
+$script:RebootQueueRunning = $true
+$script:RebootQueue.Clear()
+foreach ($n in 'srv-gone', 'srv-busy', 'srv-done', 'srv-3', 'srv-2') { $script:RebootQueue.Enqueue($n) }
+Step-RebootQueue
+Check "only the next one that may go down does" (($script:Started -join ',') -eq 'srv-3')
+Check "the rest stays queued"                  ($script:RebootQueue.Count -eq 1)
+Check "a removed server is named in the log"   ((Get-LoggedLike '*srv-gone - no longer in the server list*').Count -eq 1)
+Check "so is a busy one"                       ((Get-LoggedLike '*srv-busy - still busy*').Count -eq 1)
+Check "and one rebooted by hand"               ((Get-LoggedLike '*srv-done - no reboot needed*').Count -eq 1)
+
+Case "nobody left in the queue may go down"
+$script:Started = @(); $script:Logged = @()
+$script:RebootQueue.Clear()
+$script:RebootQueue.Enqueue('srv-gone')
+Step-RebootQueue
+Check "nothing is rebooted"                    ($script:Started.Count -eq 0)
+Check "and the run ends"                       (-not $script:RebootQueueRunning)
 
 Case "the last reboot in the queue has finished"
 $script:Started = @(); $script:Logged = @()
@@ -2275,6 +2348,19 @@ Check "the run is over"                        (-not $script:RebootQueueRunning)
 Check "scans stop gating later manual reboots" (-not $script:RebootVerifyScan)
 Check "the report was written"                 ((Get-LoggedLike '*Patch window finished*').Count -eq 1)
 Check "the window is closed"                   ($null -eq $script:PatchWindow)
+
+Case "a server taken off the list during a patch window is reported as skipped"
+Reset-Pw
+Set-PwGrid @(,@('SRV-A', 'Up to date', 'No'))
+$script:PatchWindow = New-TestPlan -Servers @('SRV-A', 'SRV-GONE')
+$script:PatchWindow.Phase  = 'Rebooting'
+$script:PatchWindow.Queued = @('SRV-A', 'SRV-GONE')
+$script:RebootQueueRunning = $true
+$script:RebootQueue.Enqueue('SRV-GONE')
+Step-RebootQueue
+Check "it is not rebooted"                     ($script:RebootStarted.Count -eq 0)
+Check "nor counted as rebooted"                ((Get-LoggedLike '*finished: 1 rebooted, 1 clean, 0 need attention, 1 skipped*').Count -eq 1)
+Check "the report says why"                    ((Get-LoggedLike '*skipped - SRV-GONE : no longer in the server list*').Count -eq 1)
 
 Case "a manual reboot run ending does not end a window still waiting"
 Reset-Pw

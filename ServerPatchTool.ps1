@@ -1234,8 +1234,24 @@ function Register-JobAuthOutcome {
 # Split out so the tests can exercise the guard without a window, and so the one
 # event that can cost a maintenance window cannot be missed in the log.
 function Show-AuthHaltNotice {
-    param([string]$Text, [string]$Title = "Logons are being rejected")
-    [System.Windows.MessageBox]::Show($Text, $Title, "OK", "Warning") | Out-Null
+    param([string]$Text, [string]$Title = "Logons are being rejected", [string]$Icon = "Warning")
+    Show-Notice -Text $Text -Title $Title -Icon $Icon
+}
+
+# For anything a finished job has to tell the operator. The job timer does not
+# tick again until its current tick returns, so a box opened from there and left
+# on the screen overnight would hold back every reboot of a patch window. This
+# way the tick returns first, and the timer goes on behind the box.
+function Show-Notice {
+    param([string]$Text, [string]$Title, [string]$Icon = "Information")
+    $window.Dispatcher.BeginInvoke([action]{
+        Open-NoticeBox -Text $Text -Title $Title -Icon $Icon
+    }.GetNewClosure()) | Out-Null
+}
+
+function Open-NoticeBox {
+    param([string]$Text, [string]$Title, [string]$Icon)
+    [System.Windows.MessageBox]::Show($Text, $Title, "OK", $Icon) | Out-Null
 }
 
 # Runs once per tick, after every finished job has been handled, so the run is
@@ -1258,8 +1274,7 @@ function Step-AuthLockdown {
             "If the domain password was rotated, set the new one with Credentials > Change Password, " +
             "then confirm it with Test before starting again."
     Write-Log $text "ERROR"
-    # Before the message box: that one blocks until somebody clicks it, and by
-    # then the window it cost may be over.
+    # The box waits for somebody to come and read it; the mail finds them.
     Send-Notification -Event 'Halt' -Summary "Run halted: $reason" -Lines @($text) | Out-Null
     Show-AuthHaltNotice -Text $text
     return $true
@@ -1308,7 +1323,7 @@ function Complete-CredentialTest {
     if ($r -and $r.Success) {
         Write-Log "Credential '$Label' authenticated against $ServerName (answered as $($r.RemoteName))"
         Update-StatusBar "Credential OK"
-        Show-AuthHaltNotice -Title "Credential OK" `
+        Show-AuthHaltNotice -Title "Credential OK" -Icon "Information" `
             -Text "'$Label' authenticated against $ServerName. The server answered as $($r.RemoteName)."
         return $true
     }
@@ -3202,8 +3217,25 @@ $script:RebootVerifyScan = $false
 function Step-RebootQueue {
     param([switch]$AfterFailure)
 
-    if ($script:RebootQueue.Count -gt 0) {
-        $next = $script:RebootQueue.Dequeue()
+    # The queue may be hours old by the time a server's turn comes: it may have
+    # been taken off the list since, be in the middle of an install, or have
+    # been rebooted by hand. So it is held to the same rules once more.
+    $next = $null
+    while (-not $next -and $script:RebootQueue.Count -gt 0) {
+        $name = $script:RebootQueue.Dequeue()
+        $pick = Get-PatchWindowRebootList -Servers @($name)
+        if ($pick.Reboot.Count -gt 0) { $next = $name; break }
+
+        $skipped = $pick.Skipped[0]
+        Write-Log "Sequential reboot: not rebooting $name - $($skipped.Reason)" "WARN"
+        $pw = $script:PatchWindow
+        if ($pw -and $pw.Phase -eq 'Rebooting') {
+            $pw.Queued  = @($pw.Queued | Where-Object { $_ -ne $name })
+            $pw.Skipped = @($pw.Skipped) + $skipped
+        }
+    }
+
+    if ($next) {
         $note = if ($AfterFailure) { " (previous failed)" } else { "" }
         Update-StatusBar "Rebooting $next... ($($script:RebootQueue.Count) remaining in queue)"
         Write-Log "Sequential reboot: proceeding to $next$note"
@@ -4709,14 +4741,12 @@ function Send-TestNotification {
         $r = $result | Select-Object -First 1
         Complete-Notification -Result $r -What "test" | Out-Null
         if ($r -and $r.Success) {
-            [System.Windows.MessageBox]::Show(
-                "The test message was accepted by the relay. Check the inbox.",
-                "Email Notifications", "OK", "Information") | Out-Null
+            Show-Notice -Title "Email Notifications" `
+                -Text "The test message was accepted by the relay. Check the inbox."
         } else {
             $why = if ($r -and $r.Error) { $r.Error } else { "the send job returned nothing" }
-            [System.Windows.MessageBox]::Show(
-                "The test message was not sent:`n`n$why",
-                "Email Notifications", "OK", "Warning") | Out-Null
+            Show-Notice -Title "Email Notifications" -Icon "Warning" `
+                -Text "The test message was not sent:`n`n$why"
         }
     }.GetNewClosure()
 }
